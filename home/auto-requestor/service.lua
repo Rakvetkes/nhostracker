@@ -7,6 +7,7 @@ local computer = require('computer')
 local thread = require('thread')
 local log = require('system.logger').get('AR')
 local Rules = require('auto-requestor.rules')
+local profiler = require("system.profiler")
 
 local Service = {}
 
@@ -25,19 +26,6 @@ local queue = {}
 local results = {}
 local nextCommand = 1
 local lastError
-
-local debugStats = {
-    loops = 0,
-
-    lastStep = 0,
-    maxStep = 0,
-
-    lastSleep = 0,
-    maxSleep = 0,
-
-    totalStep = 0,
-    totalSleep = 0,
-}
 
 local function changed()
     version = version + 1
@@ -262,11 +250,15 @@ end
 local function run()
     while not stopping or #queue > 0 do
         if #queue > 0 then
+            local e, w, c = profiler.begin()
+
             local cmd = table.remove(queue, 1)
             complete(cmd)
+
+            profiler.finish("AR.Command", e, w, c)
         end
 
-        local t = computer.uptime()
+        local e, w, c = profiler.begin()
 
         if not stopping and #queue == 0 then
             local updated = scheduler:step(
@@ -284,30 +276,13 @@ local function run()
             end
         end
 
-        local step = computer.uptime() - t
+        profiler.finish("AR.Step", e, w, c)
 
-        t = computer.uptime()
+        e, w, c = profiler.begin()
 
         os.sleep(schedulerConfig.loopInterval)
 
-        local sleep = computer.uptime() - t
-
-        debugStats.loops = debugStats.loops + 1
-
-        debugStats.lastStep = step
-        debugStats.lastSleep = sleep
-
-        debugStats.maxStep =
-            math.max(debugStats.maxStep, step)
-
-        debugStats.maxSleep =
-            math.max(debugStats.maxSleep, sleep)
-
-        debugStats.totalStep =
-            debugStats.totalStep + step
-
-        debugStats.totalSleep =
-            debugStats.totalSleep + sleep
+        profiler.finish("AR.Sleep", e, w, c)
     end
 end
 
@@ -705,17 +680,6 @@ function Service.status()
 
         lastError = lastError,
     }
-end
-
-function Service.debug()
-    local result = Rules.copy(debugStats)
-
-    local n = math.max(1, result.loops)
-
-    result.avgStep = result.totalStep / n
-    result.avgSleep = result.totalSleep / n
-
-    return result
 end
 
 return Service

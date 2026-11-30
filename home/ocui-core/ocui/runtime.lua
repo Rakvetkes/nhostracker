@@ -6,6 +6,14 @@ local State = require("ocui.state")
 local Theme = require("ocui.theme")
 local Runtime = {}; Runtime.__index = Runtime
 
+local function noop() end
+
+local NO_PROFILER = {
+  begin = noop,
+  finish = noop,
+  observe = noop,
+}
+
 local function positive(value, name, zero)
   assert(type(value) == "number" and value < math.huge and value >= (zero and 0 or 0)
     and (zero or value > 0), name .. " must be a finite " .. (zero and "non-negative" or "positive") .. " number")
@@ -103,18 +111,89 @@ local function paint(node, renderer)
   for _,child in ipairs(node.children) do paint(child,renderer) end
 end
 function Runtime:_frame()
-  local frameStarted=self.clock()
-  self.dirty=false
-  local vnode=self.view(self.context)
-  assert(vnode and vnode.type, "view must return one vnode (wrap multiple roots in stack/row/column)")
-  self.root=Element.reconcile(self.root,vnode,nil,self.context)
-  Layout.layout(self.root,self.renderer.width,self.renderer.height,self.context)
+  local p = self.options.profiler or NO_PROFILER
+  local frameStarted = self.clock()
+
+  local fe, fw, fc = p.begin()
+
+  self.dirty = false
+
+  -- View
+  local e, w, c = p.begin()
+
+  local vnode = self.view(self.context)
+
+  assert(vnode and vnode.type,
+    "view must return one vnode (wrap multiple roots in stack/row/column)")
+
+  p.finish("OCUI.View", e, w, c)
+
+  -- Reconcile
+  e, w, c = p.begin()
+
+  self.root = Element.reconcile(
+    self.root, vnode, nil, self.context
+  )
+
+  p.finish("OCUI.Reconcile", e, w, c)
+
+  -- Layout
+  e, w, c = p.begin()
+
+  Layout.layout(
+    self.root,
+    self.renderer.width,
+    self.renderer.height,
+    self.context
+  )
+
   self.events:setRoot(self.root)
-  self.renderer:begin(Theme.get(self.theme,"foreground",0xFFFFFF),Theme.get(self.theme,"background",0))
-  paint(self.root,self.renderer)
-  self.stats=self.renderer:flush()
-  -- Cap frame starts. A slow GPU flush has already consumed the interval.
-  self.lastFrame=frameStarted
+
+  p.finish("OCUI.Layout", e, w, c)
+
+  -- Paint
+  e, w, c = p.begin()
+
+  self.renderer:begin(
+    Theme.get(self.theme, "foreground", 0xFFFFFF),
+    Theme.get(self.theme, "background", 0)
+  )
+
+  paint(self.root, self.renderer)
+
+  p.finish("OCUI.Paint", e, w, c)
+
+  -- GPU flush
+  e, w, c = p.begin()
+
+  self.stats = self.renderer:flush()
+
+  p.finish("OCUI.Flush", e, w, c)
+
+  p.observe("OCUI.GPU.setCalls",
+    fe, self.stats.setCalls)
+
+  p.observe("OCUI.GPU.colorCalls",
+    fe, self.stats.colorCalls)
+
+  p.observe("OCUI.GPU.cells",
+    fe, self.stats.cells)
+
+  p.finish("OCUI.Frame", fe, fw, fc)
+
+  -- Input-to-frame latency
+  if self.keyProfileEpoch then
+    p.finish(
+      "OCUI.KeyToFrame",
+      self.keyProfileEpoch,
+      self.keyProfileWall,
+      self.keyProfileCPU
+    )
+
+    self.keyProfileEpoch = nil
+  end
+
+  self.lastFrame = frameStarted
 end
 function Runtime:_fail(err)
   self.stopped=true
@@ -170,7 +249,20 @@ function Runtime:_signal(name,...)
   if not self.stopped then
     -- Signals, focus changes and explicit invalidate() schedule actual changes.
     -- Read-only input should not rebuild/layout/paint the entire tree.
-    self.events:dispatch(name,...)
+    local p = self.options.profiler or NO_PROFILER
+    local e, w, c = p.begin()
+
+    self.events:dispatch(name, ...)
+
+    p.finish("OCUI.Event", e, w, c)
+
+    if name == "key_down" and e and self.dirty then
+      if self.keyProfileEpoch ~= e then
+        self.keyProfileEpoch = e
+        self.keyProfileWall = w
+        self.keyProfileCPU = c
+      end
+    end
   end
 end
 function Runtime:dispatch(name,...)

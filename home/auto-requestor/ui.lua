@@ -10,6 +10,7 @@ local w = require("widgets")
 local term = require("term")
 local fs = require("filesystem")
 local serialization = require("serialization")
+local profiler = require("system.profiler")
 
 local ar = require("auto-requestor.service")
 local Rules = require("auto-requestor.rules")
@@ -1370,9 +1371,16 @@ app = ui.new({
     term = term,
     theme = w.Style.defaults,
     view = view,
+    profiler = profiler,
 })
 
-app:every(0.5, refresh)
+app:every(0.5, function()
+    local e, w, c = profiler.begin()
+
+    refresh()
+
+    profiler.finish("AR.Refresh", e, w, c)
+end)
 
 local ok, err = app:run()
 

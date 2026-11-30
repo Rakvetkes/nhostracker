@@ -1,6 +1,40 @@
 
 local Cleanup = {}
 
+local profiler = require("system.profiler")
+
+local function measured(name, fn, ...)
+    local e, w, c = profiler.begin()
+
+    if not e then
+        return fn(...)
+    end
+
+    local ok, a, b = pcall(fn, ...)
+
+    profiler.finish(name, e, w, c)
+
+    if not ok then
+        error(a, 0)
+    end
+
+    return a, b
+end
+
+local function observeSize(name, items)
+    if not profiler.isEnabled() then return end
+    if type(items) ~= "table" then return end
+
+    local e = profiler.begin()
+    local count = 0
+
+    for _ in pairs(items) do
+        count = count + 1
+    end
+
+    profiler.observe(name, e, count)
+end
+
 local function isToken(item, config)
     return type(item) == "table"
         and item.name == config.itemName
@@ -8,11 +42,15 @@ local function isToken(item, config)
 end
 
 local function eligible(cpu, config)
-    if not cpu.isBusy() then
+    if not measured("CJ.IsBusy", cpu.isBusy) then
         return false
     end
 
-    local pending, err = cpu.pendingItems()
+    local pending, err = measured(
+        "CJ.PendingItems", cpu.pendingItems
+    )
+
+    observeSize("CJ.PendingSize", pending)
 
     if type(pending) ~= "table" then
         error(err or "Invalid pendingItems result")
@@ -22,7 +60,11 @@ local function eligible(cpu, config)
         return false
     end
 
-    local active, err = cpu.activeItems()
+    local active, err = measured(
+        "CJ.ActiveItems", cpu.activeItems
+    )
+
+    observeSize("CJ.ActiveSize", active)
 
     if type(active) ~= "table" then
         error(err or "Invalid activeItems result")
@@ -52,7 +94,9 @@ local function eligible(cpu, config)
 end
 
 function Cleanup.scan(me, config, report)
-    local cpus, err = me.getCpus()
+    local cpus, err = measured(
+        "CJ.GetCPUs", me.getCpus
+    )
 
     if type(cpus) ~= "table" then
         error(err or "Failed to get CPUs")
@@ -119,7 +163,9 @@ function Cleanup.scan(me, config, report)
                     return
                 end
 
-                local cancelled, err = cpu.cancel()
+                local cancelled, err = measured(
+                    "CJ.Cancel", cpu.cancel
+                )
 
                 if cancelled == true then
                     report.cancelled =
@@ -159,7 +205,7 @@ function Cleanup.scan(me, config, report)
             end
         end
 
-        os.sleep(0) -- Yield between CPUs.
+        measured("CJ.Yield", os.sleep, 0)
     end
 
     return report

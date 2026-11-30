@@ -3,6 +3,7 @@ local component = require("component")
 local computer = require("computer")
 local thread = require("thread")
 local log = require("system.logger").get("CJ")
+local profiler = require("system.profiler")
 
 local Cleanup = require("crafting-janitor.cleanup")
 local Service = {}
@@ -191,11 +192,15 @@ local function scanOnce()
         matches = {},
     }
 
+    local e, w, c = profiler.begin()
+
     local ok, err = pcall(function()
         local me = getME(config)
 
         Cleanup.scan(me, config, report)
     end)
+
+    profiler.finish("CJ.Scan", e, w, c)
 
     if not ok then
         report.errors = report.errors + 1

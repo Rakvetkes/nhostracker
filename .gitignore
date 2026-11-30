@@ -8,6 +8,7 @@
 *.dat
 *.dat.bak
 *.tmp
+profile*.txt
 
 # Resource catalogue
 *.bin

@@ -2,6 +2,7 @@
 local ui = require("ocui")
 local w = require("widgets")
 local unicode = require("unicode")
+local profiler = require("system.profiler")
 
 local DisplayName = require(
     "auto-requestor.catalogue.display_name"
@@ -74,12 +75,24 @@ function Picker:loadPage(number)
         return
     end
 
+    local e, wall, cpu = profiler.begin()
+
     local ok, rows, nextCursor, examined = pcall(
         self.session.page,
         self.session,
         cursor,
         PAGE_SIZE
     )
+
+    profiler.finish("Catalogue.Page", e, wall, cpu)
+
+    if ok and examined then
+        profiler.observe(
+            "Catalogue.Examined",
+            e,
+            examined
+        )
+    end
 
     if not ok then
         self.page:set({
@@ -115,12 +128,16 @@ function Picker:search(text, kind)
     self.session = nil
     self.starts = {}
 
+    local e, wall, cpu = profiler.begin()
+
     local ok, session = pcall(
         self.catalog.query,
         self.catalog,
         text,
         kind
     )
+
+    profiler.finish("Catalogue.Query", e, wall, cpu)
 
     if not ok then
         self.page:set({
