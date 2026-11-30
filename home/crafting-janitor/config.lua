@@ -1,6 +1,6 @@
 
 return {
-    interval = 5,
+    interval = 2,
     dryRun = false,
 
     -- Set an explicit address if multiple

@@ -325,12 +325,29 @@ local ListView = ui.define("ListView", {
                         visible, #list, visible
                     ))
                 else
-                    selectItem(
-                        node,
-                        first + y + 1,
-                        keyboard.isControlDown(),
-                        keyboard.isShiftDown()
-                    )
+                    local index = first + y + 1
+                    local ctrl = keyboard.isControlDown()
+                    local shift = keyboard.isShiftDown()
+
+                    selectItem(node, index, ctrl, shift)
+
+                    -- Column 1 is the first content cell.
+                    local column = math.floor(e.localX) - 1
+                    local onRowClick = node.props.onRowClick
+
+                    if onRowClick
+                        and list[index]
+                        and not ctrl
+                        and not shift
+                        and column >= 1
+                        and column <= node.bounds.width - 3 then
+
+                        onRowClick(
+                            list[index],
+                            index,
+                            column
+                        )
+                    end
                 end
             end
 

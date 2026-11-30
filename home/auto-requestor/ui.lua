@@ -8,6 +8,8 @@ package.path =
 local ui = require("ocui")
 local w = require("widgets")
 local term = require("term")
+local fs = require("filesystem")
+local serialization = require("serialization")
 
 local ar = require("auto-requestor.service")
 local Rules = require("auto-requestor.rules")
@@ -35,7 +37,91 @@ local function setSingle(key)
     selection:set({[key] = true})
 end
 
-local collapsed = ui.signal({})
+local UI_PATH = "/home/auto-requestor/ui.dat"
+
+local function readCollapsed(path)
+    local f = assert(io.open(path, "r"))
+    local raw, err = f:read("*a")
+    f:close()
+    assert(raw, err)
+
+    local saved = serialization.unserialize(raw)
+    assert(type(saved) == "table", "Invalid UI preferences")
+
+    local result = {}
+
+    for id, value in pairs(saved) do
+        if type(id) == "number"
+            and id >= 2
+            and id % 1 == 0
+            and value == true then
+
+            result[id] = true
+        end
+    end
+
+    return result
+end
+
+local function loadCollapsed()
+    for _, path in ipairs({
+        UI_PATH,
+        UI_PATH .. ".bak",
+    }) do
+        if fs.exists(path) then
+            local ok, result = pcall(readCollapsed, path)
+
+            if ok then return result end
+        end
+    end
+
+    return {}
+end
+
+local function saveCollapsed(state)
+    local tmp = UI_PATH .. ".tmp"
+    local backup = UI_PATH .. ".bak"
+
+    local f = assert(io.open(tmp, "w"))
+
+    local ok, err = f:write(
+        serialization.serialize(state)
+    )
+
+    local flushed, flushErr = f:flush()
+    local closed, closeErr = f:close()
+
+    assert(ok, err)
+    assert(flushed, flushErr)
+    assert(
+        closed ~= false and not closeErr,
+        closeErr or "Close failed"
+    )
+
+    readCollapsed(tmp)
+
+    if fs.exists(UI_PATH) then
+        if fs.exists(backup) then
+            assert(fs.remove(backup))
+        end
+
+        assert(fs.rename(UI_PATH, backup))
+    end
+
+    local renamed, reason = fs.rename(tmp, UI_PATH)
+
+    if not renamed then
+        if fs.exists(backup)
+            and not fs.exists(UI_PATH) then
+
+            fs.rename(backup, UI_PATH)
+        end
+
+        error(reason or "Could not save UI preferences")
+    end
+end
+
+local collapsed = ui.signal(loadCollapsed())
 local editor = ui.signal(nil)
 local message = ui.signal("")
 local busy = ui.signal(false)
@@ -256,9 +342,18 @@ end
 local function toggleGroup(id)
     local nextState = Rules.copy(collapsed:get())
 
-    nextState[id] = not nextState[id]
+    nextState[id] = not nextState[id] or nil
 
     collapsed:set(nextState)
+
+    local ok, err = pcall(saveCollapsed, nextState)
+
+    if not ok then
+        message:set(
+            "Could not save UI preferences: "
+            .. tostring(err)
+        )
+    end
 end
 
 local function conditionText(rule, rt)
@@ -749,7 +844,7 @@ local function details(row)
                     and "Enabled" or "Disabled")
             ),
 
-            Label("Enter to expand or collapse", "muted"),
+            Label("Click [+/-] or press Enter to toggle", "muted"),
         })
     end
 
@@ -1142,6 +1237,14 @@ local function view()
                 selection:set(nextKeys)
             end,
 
+            onRowClick = function(row, _, column)
+                if row.kind == "group"
+                    and column <= 3 then
+
+                    toggleGroup(row.entry.id)
+                end
+            end,
+
             onActivate = function(row)
                 if multiple then
                     if not blocked then
@@ -1225,11 +1328,6 @@ local function view()
                 end)
             end, blocked or not current
                 or current.kind ~= "rule"),
-
-            Button("Expand/Collapse", function()
-                toggleGroup(current.entry.id)
-            end, not current
-                or current.kind ~= "group"),
 
             Button("Delete", function()
                 confirmDelete(current)
