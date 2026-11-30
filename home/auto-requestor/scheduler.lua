@@ -438,6 +438,30 @@ end
 
 -- Round-robin scheduler
 
+local ignoredFields = {
+    lastCheck = true,
+    nextCheck = true,
+    checkDelay = true,
+}
+
+local function snapshotChanged(before, after)
+    for key, value in pairs(before) do
+        if not ignoredFields[key]
+            and after[key] ~= value then
+            return true
+        end
+    end
+
+    for key, value in pairs(after) do
+        if not ignoredFields[key]
+            and before[key] ~= value then
+            return true
+        end
+    end
+
+    return false
+end
+
 function Scheduler:step(paused, canSubmit)
     if self:refreshME() then
         return true
@@ -459,7 +483,13 @@ function Scheduler:step(paused, canSubmit)
         local now = computer.uptime()
 
         if rt.job and now >= rt.nextPoll then
-            return self:pollJob(rt)
+            local before = self:snapshot(id)
+
+            self:pollJob(rt)
+
+            return snapshotChanged(
+                before, self:snapshot(id)
+            )
         end
 
         if self.me
@@ -487,11 +517,15 @@ function Scheduler:step(paused, canSubmit)
             end
 
         elseif now >= rt.nextCheck then
+            local before = self:snapshot(id)
+
             self:check(
                 rule, rt, paused, canSubmit
             )
 
-            return true
+            return snapshotChanged(
+                before, self:snapshot(id)
+            )
         end
     end
 
