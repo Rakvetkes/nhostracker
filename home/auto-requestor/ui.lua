@@ -381,11 +381,11 @@ local function openRule(entry)
         amount = tostring(rule and rule.amount or 1),
 
         checkInterval = tostring(
-            rule and rule.checkInterval or 5
+            rule and rule.checkInterval or 10
         ),
 
         cooldown = tostring(
-            rule and rule.cooldown or 10
+            rule and rule.cooldown or 30
         ),
     })
 

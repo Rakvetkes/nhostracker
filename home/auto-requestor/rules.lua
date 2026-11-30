@@ -137,7 +137,7 @@ function Rules.validate(r)
 
     local groupId = r.groupId or 1
     local order = r.order or 0
-    local checkInterval = r.checkInterval or 5
+    local checkInterval = r.checkInterval or 10
 
     assert(
         integer(groupId, 1),
