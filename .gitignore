@@ -1,0 +1,23 @@
+# Runtime directories
+/mnt/
+/tmp/
+/var/log/
+
+# Runtime data
+*.log
+*.dat
+*.dat.bak
+*.tmp
+
+# Resource catalogue
+*.bin
+*.idx
+*.csv
+
+# Machine-specific data
+/etc/hostname
+
+# Host OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini

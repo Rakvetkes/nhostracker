@@ -1,0 +1,275 @@
+-- Character-grid compositor. GPU proxies use dot calls (OpenComputers API).
+local Renderer = {}
+Renderer.__index = Renderer
+local Canvas = {}
+Canvas.__index = Canvas
+
+local function integer(n, name, low)
+  assert(type(n) == "number" and n > -math.huge and n < math.huge and n == math.floor(n) and n >= (low or 1),
+    (name or "coordinate") .. " must be an integer >= " .. (low or 1))
+  return n
+end
+
+-- Used only outside OC. OC's unicode.charWidth is the source of truth in-game.
+local function fallbackWidth(ch)
+  local cp = utf8.codepoint(ch)
+  if cp < 32 or (cp >= 127 and cp < 160) then return 0 end
+  if (cp >= 0x1100 and cp <= 0x115F) or cp == 0x2329 or cp == 0x232A or
+    (cp >= 0x2E80 and cp <= 0xA4CF and cp ~= 0x303F) or
+    (cp >= 0xAC00 and cp <= 0xD7A3) or (cp >= 0xF900 and cp <= 0xFAFF) or
+    (cp >= 0xFE10 and cp <= 0xFE19) or (cp >= 0xFE30 and cp <= 0xFE6F) or
+    (cp >= 0xFF00 and cp <= 0xFF60) or (cp >= 0xFFE0 and cp <= 0xFFE6) or
+    (cp >= 0x20000 and cp <= 0x3FFFD) then return 2 end
+  if (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0xFE00 and cp <= 0xFE0F) then return 0 end
+  return 1
+end
+
+local function unicodeAPI(injected)
+  if injected then return injected end
+  local ok, native = pcall(require, "unicode")
+  if ok then return native end
+  assert(utf8 and utf8.codes, "native unicode module or Lua 5.3 utf8 is required")
+  return {charWidth = fallbackWidth}
+end
+
+local function chars(s)
+  -- Lua 5.3 utf8.codes also rejects malformed UTF-8 instead of corrupting cells.
+  local iter, state, pos = utf8.codes(s)
+  return function()
+    local start, cp = iter(state, pos)
+    pos = start
+    if not start then return end
+    return utf8.char(cp)
+  end
+end
+
+local function color(c)
+  return integer(c, "RGB color", 0) <= 0xFFFFFF and c or error("RGB color exceeds 0xFFFFFF")
+end
+
+local function cell(ch, fg, bg, w)
+  return {char = ch, foreground = fg, background = bg, width = w}
+end
+
+local function equal(a, b)
+  return a and b and a.char == b.char and a.foreground == b.foreground and
+    a.background == b.background and a.width == b.width
+end
+
+local function intersect(a, b)
+  local x, y = math.max(a.x, b.x), math.max(a.y, b.y)
+  return {x = x, y = y, width = math.max(0, math.min(a.x+a.width, b.x+b.width)-x),
+    height = math.max(0, math.min(a.y+a.height, b.y+b.height)-y)}
+end
+
+function Renderer.new(gpu, opts)
+  opts = opts or {}
+  -- OC proxy methods are tables with __call; host mocks often use functions.
+  local setter = gpu and gpu.set
+  local methodMeta = getmetatable(setter)
+  assert(type(setter) == "function" or (type(methodMeta) == "table" and
+    type(methodMeta.__call) == "function"), "GPU proxy is required")
+  local w, h
+  if gpu.getViewport then w, h = gpu.getViewport() else w, h = gpu.getResolution() end
+  local self = setmetatable({gpu = gpu, unicode = unicodeAPI(opts.unicode),
+    foreground = color(opts.foreground or 0xFFFFFF), background = color(opts.background or 0),
+    committed = {}, desired = {}, _fg = nil, _bg = nil}, Renderer)
+  assert(type(self.unicode.charWidth) == "function", "unicode.charWidth is required")
+  self:resize(w, h)
+  return self
+end
+
+function Renderer:resize(w, h)
+  self.width, self.height = integer(w, "width"), integer(h, "height")
+  self:invalidate()
+  self:begin()
+end
+
+function Renderer:invalidate()
+  self.committed = {}
+  self._fg, self._bg = nil, nil
+end
+
+function Renderer:begin(fg, bg)
+  self.foreground = color(fg or self.foreground)
+  self.background = color(bg or self.background)
+  -- Keep backing arrays between frames; replacing them creates substantial GC
+  -- pressure on low-memory OC machines even when the visible frame is unchanged.
+  self.desired = self.desired or {}
+  -- Cell records are immutable. Sharing the clear cell avoids thousands of
+  -- tables on small OC machines; committed frames hold only a shallow array.
+  local blank = cell(" ", self.foreground, self.background, 1)
+  local count = self.width*self.height
+  for i = 1, count do self.desired[i] = blank end
+  for i = count+1, #self.desired do self.desired[i] = nil end
+  return self
+end
+
+function Renderer:canvas(rect)
+  rect = rect or {x = 1, y = 1, width = self.width, height = self.height}
+  integer(rect.x, "x", -math.huge); integer(rect.y, "y", -math.huge)
+  integer(rect.width, "width", 0); integer(rect.height, "height", 0)
+  return setmetatable({renderer = self, originX = rect.x, originY = rect.y,
+    width = rect.width, height = rect.height,
+    _clip = intersect(rect, {x = 1, y = 1, width = self.width, height = self.height})}, Canvas)
+end
+
+function Canvas:clip(rect)
+  integer(rect.x, "clip x", -math.huge); integer(rect.y, "clip y", -math.huge)
+  integer(rect.width, "clip width", 0); integer(rect.height, "clip height", 0)
+  return setmetatable({renderer = self.renderer, originX = self.originX, originY = self.originY,
+    width = self.width, height = self.height,
+    _clip = intersect(self._clip, {x = self.originX+rect.x-1, y = self.originY+rect.y-1,
+      width = rect.width, height = rect.height})}, Canvas)
+end
+
+function Renderer:_clearFootprint(x, y)
+  local i = (y-1)*self.width+x
+  local old = self.desired[i]
+  if old.width == 0 then i, x = i-1, x-1; old = self.desired[i] end
+  if old.width == 2 then
+    -- A GPU glyph is atomic: covering either half removes the old pair.
+    self.desired[i] = cell(" ", old.foreground, old.background, 1)
+    self.desired[i+1] = cell(" ", old.foreground, old.background, 1)
+  end
+end
+
+function Canvas:_put(x, y, ch, fg, bg, w, shared)
+  local r, clip = self.renderer, self._clip
+  x, y = self.originX+x-1, self.originY+y-1
+  if w < 1 or y < clip.y or y >= clip.y+clip.height or
+    x < clip.x or x+w > clip.x+clip.width then return false end
+  r:_clearFootprint(x, y)
+  if w == 2 then r:_clearFootprint(x+1, y) end
+  local i = (y-1)*r.width+x
+  r.desired[i] = shared or cell(ch, fg, bg, w)
+  if w == 2 then r.desired[i+1] = cell("", fg, bg, 0) end
+  return true
+end
+
+function Canvas:set(x, y, ch, fg, bg)
+  integer(x, "x", -math.huge); integer(y, "y", -math.huge)
+  assert(type(ch) == "string" and utf8.len(ch) == 1, "set expects exactly one UTF-8 code point")
+  fg, bg = color(fg or self.renderer.foreground), color(bg or self.renderer.background)
+  local w = self.renderer.unicode.charWidth(ch)
+  assert(w == 0 or w == 1 or w == 2, "unsupported character width")
+  return self:_put(x, y, ch, fg, bg, w)
+end
+
+function Canvas:text(x, y, s, fg, bg)
+  integer(x, "x", -math.huge); integer(y, "y", -math.huge)
+  assert(type(s) == "string", "text expects a string")
+  fg, bg = color(fg or self.renderer.foreground), color(bg or self.renderer.background)
+  local initialX = x
+  for ch in chars(s) do
+    if ch == "\n" then x, y = initialX, y+1
+    elseif ch ~= "\r" then
+      local w = self.renderer.unicode.charWidth(ch)
+      assert(w == 0 or w == 1 or w == 2, "unsupported character width")
+      self:_put(x, y, ch, fg, bg, w)
+      x = x+w
+    end
+  end
+  return self
+end
+
+function Canvas:measureText(s)
+  local w, line, h = 0, 0, 1
+  for ch in chars(s) do
+    if ch == "\n" then w, line, h = math.max(w, line), 0, h+1
+    elseif ch ~= "\r" then line = line+self.renderer.unicode.charWidth(ch) end
+  end
+  return math.max(w, line), h
+end
+
+function Canvas:fill(x, y, w, h, ch, fg, bg)
+  integer(x, "x", -math.huge); integer(y, "y", -math.huge)
+  integer(w, "width", 0); integer(h, "height", 0)
+  ch = ch or " "
+  assert(type(ch) == "string" and utf8.len(ch) == 1 and self.renderer.unicode.charWidth(ch) == 1,
+    "fill character must have display width one")
+  fg, bg = color(fg or self.renderer.foreground), color(bg or self.renderer.background)
+  -- Iterate only the visible rectangle even when callers use large geometry.
+  local c = self._clip
+  local x1, y1 = math.max(x, c.x-self.originX+1), math.max(y, c.y-self.originY+1)
+  local x2 = math.min(x+w-1, c.x+c.width-self.originX)
+  local y2 = math.min(y+h-1, c.y+c.height-self.originY)
+  local shared = cell(ch, fg, bg, 1)
+  for yy = y1, y2 do for xx = x1, x2 do self:_put(xx, yy, ch, fg, bg, 1, shared) end end
+  return self
+end
+
+function Canvas:halfPixel(x, y, value)
+  integer(x, "x", -math.huge); integer(y, "half-pixel y", -math.huge)
+  value = color(value)
+  local row = math.floor((y-1)/2)+1
+  local absX, absY = self.originX+x-1, self.originY+row-1
+  local c, r = self._clip, self.renderer
+  if absX < c.x or absX >= c.x+c.width or absY < c.y or absY >= c.y+c.height then return false end
+  local old = r.desired[(absY-1)*r.width+absX]
+  local top, bottom
+  if old.char == "▀" then top, bottom = old.foreground, old.background
+  elseif old.char == "▄" then top, bottom = old.background, old.foreground
+  elseif old.char == "█" then top, bottom = old.foreground, old.foreground
+  else top, bottom = old.background, old.background end
+  if y % 2 == 1 then top = value else bottom = value end
+  if top == bottom then return self:_put(x, row, " ", top, bottom, 1) end
+  return self:_put(x, row, "▀", top, bottom, 1)
+end
+
+function Renderer:getCell(x, y)
+  integer(x, "x"); integer(y, "y")
+  if x > self.width or y > self.height then return nil end
+  local c = self.desired[(y-1)*self.width+x]
+  return cell(c.char, c.foreground, c.background, c.width)
+end
+
+local function call(gpu, method, ...)
+  local ok, why = gpu[method](...)
+  -- OC normally returns nil,reason for operational failures (e.g. low energy).
+  -- Color setters return the previous numeric color, including zero.
+  assert(ok ~= nil and ok ~= false, "GPU " .. method .. " failed: " .. tostring(why))
+end
+
+function Renderer:flush()
+  local stats = {setCalls = 0, colorCalls = 0, cells = 0}
+  local ok, failure = xpcall(function()
+    local w = self.width
+    local dirty = self._dirty or {}
+    self._dirty = dirty
+    for y = 1, self.height do
+      local base = (y-1)*w
+      for x = 1, w do dirty[x] = not equal(self.desired[base+x], self.committed[base+x]) end
+      -- A dirty continuation always redraws its lead. Old wide glyphs must also
+      -- redraw both destinations because physical writes may erase their pair.
+      for x = 1, w do
+        local new, old = self.desired[base+x], self.committed[base+x]
+        if new.width == 2 and (dirty[x] or dirty[x+1]) then dirty[x], dirty[x+1] = true, true end
+        if old and old.width == 2 and (dirty[x] or dirty[x+1]) then dirty[x], dirty[x+1] = true, true end
+        if new.width == 0 and dirty[x] then dirty[x-1] = true end
+      end
+      local x = 1
+      while x <= w do
+        local c = self.desired[base+x]
+        if not dirty[x] or c.width == 0 then x = x+1
+        else
+          local start, fg, bg, run = x, c.foreground, c.background, {}
+          while x <= w do
+            c = self.desired[base+x]
+            if not dirty[x] or c.foreground ~= fg or c.background ~= bg then break end
+            if c.width > 0 then run[#run+1] = c.char; x = x+c.width else x = x+1 end
+          end
+          if self._fg ~= fg then call(self.gpu, "setForeground", fg, false); self._fg = fg; stats.colorCalls = stats.colorCalls+1 end
+          if self._bg ~= bg then call(self.gpu, "setBackground", bg, false); self._bg = bg; stats.colorCalls = stats.colorCalls+1 end
+          call(self.gpu, "set", start, y, table.concat(run))
+          stats.setCalls, stats.cells = stats.setCalls+1, stats.cells+x-start
+        end
+      end
+    end
+  end, debug.traceback)
+  if not ok then self:invalidate(); error(failure, 0) end
+  for i, c in ipairs(self.desired) do self.committed[i] = c end
+  return stats
+end
+
+return Renderer
