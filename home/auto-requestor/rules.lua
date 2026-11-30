@@ -28,6 +28,16 @@ local function resource(r, itemOnly)
         name = r.name,
     }
 
+    assert(
+        r.label == nil
+        or type(r.label) == "string",
+        "Invalid resource label"
+    )
+
+    if r.label and r.label:match("%S") then
+        result.label = r.label
+    end
+
     if r.kind == 'item' then
         assert(
             integer(r.damage, 0)

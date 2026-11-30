@@ -28,6 +28,13 @@ local data = ui.signal({
 })
 
 local selected = ui.signal("")
+local selection = ui.signal({})
+
+local function setSingle(key)
+    selected:set(key)
+    selection:set({[key] = true})
+end
+
 local collapsed = ui.signal({})
 local editor = ui.signal(nil)
 local message = ui.signal("")
@@ -92,6 +99,7 @@ local function resourceName(resource, label)
     end
 
     if label then return label end
+    if resource.label then return resource.label end
 
     if resource.kind == "fluid" then
         return resource.name
@@ -154,7 +162,7 @@ local function refresh()
         end
 
         if command.selectPrefix then
-            selected:set(
+            setSingle(
                 command.selectPrefix
                 .. tostring(result.value)
             )
@@ -403,10 +411,22 @@ local function selectResource(key, labelKey)
         if not draft then return end
 
         draft[key] = resource
-        draft[labelKey] = nil
+        draft[labelKey] = resource.label
 
         editor:set(draft)
     end, "all")
+end
+
+local function withLabel(resource, label)
+    if not resource then return nil end
+
+    local result = Rules.copy(resource)
+
+    if label then
+        result.label = label
+    end
+
+    return result
 end
 
 local function saveRule()
@@ -419,11 +439,17 @@ local function saveRule()
 
         condition = {
             kind = d.conditionKind,
-            resource = d.conditionResource,
+            resource = withLabel(
+                d.conditionResource,
+                d.conditionLabel
+            ),
             threshold = tonumber(d.threshold),
         },
 
-        target = d.target,
+        target = withLabel(
+            d.target,
+            d.targetLabel
+        ),
         amount = tonumber(d.amount),
         checkInterval = tonumber(d.checkInterval),
         cooldown = tonumber(d.cooldown),
@@ -800,6 +826,155 @@ local function deleteEditor(d)
     })
 end
 
+-- Batch editor
+
+local function openBatch(ids, deleting)
+    editor:set({
+        kind = deleting and "batchDelete" or "batch",
+        ids = Rules.copy(ids),
+
+        groupId = 0,
+        amount = "",
+        checkInterval = "",
+        cooldown = "",
+        order = "",
+    })
+
+    message:set("")
+end
+
+local function saveBatch()
+    local d = editor:get()
+    local patch = {}
+
+    if d.groupId ~= 0 then
+        patch.groupId = d.groupId
+    end
+
+    for _, key in ipairs({
+        "amount",
+        "checkInterval",
+        "cooldown",
+        "order",
+    }) do
+        if d[key] ~= "" then
+            local value = tonumber(d[key])
+
+            if not value then
+                message:set("Invalid field: " .. key)
+                return
+            end
+
+            patch[key] = value
+        end
+    end
+
+    send(function()
+        return ar.batchUpdate(d.ids, patch)
+    end, {closeEditor = true})
+end
+
+local function batchEditor(d, snapshot)
+    local groups = {
+        {
+            value = 0,
+            label = "Unchanged",
+        },
+    }
+
+    for _, entry in ipairs(snapshot.groups) do
+        groups[#groups + 1] = {
+            value = entry.id,
+
+            label = entry.id == 1
+                and "Ungrouped"
+                or entry.group.name,
+        }
+    end
+
+    return w.Dialog({
+        key = "batch_editor",
+        title = "Batch Edit - " .. #d.ids .. " rules",
+        width = 76,
+        onClose = closeEditor,
+    }, {
+        Label(
+            "Leave fields empty to keep existing values.",
+            "muted"
+        ),
+
+        Label("GROUP", "accent"),
+
+        w.Select({
+            key = "batch_group",
+            value = d.groupId,
+            options = groups,
+
+            layout = {width = 32},
+
+            onChange = function(value)
+                changeDraft("groupId", value)
+            end,
+        }),
+
+        Label("SCHEDULING", "accent"),
+
+        Row({
+            Field(
+                "Check interval (s)",
+                "checkInterval",
+                d.checkInterval
+            ),
+
+            Field(
+                "Cooldown (s)",
+                "cooldown",
+                d.cooldown
+            ),
+        }),
+
+        Row({
+            Field("Amount", "amount", d.amount, true),
+            Field("Order", "order", d.order, true),
+        }),
+
+        Label(message:get(), "muted"),
+
+        Row({
+            Button("Cancel", closeEditor, busy:get()),
+            Button("Apply", saveBatch, busy:get()),
+        }),
+    })
+end
+
+local function batchDeleteEditor(d)
+    return w.Dialog({
+        key = "batch_delete_editor",
+        title = "Confirm deletion",
+        width = 48,
+        onClose = closeEditor,
+    }, {
+        Label("Delete " .. #d.ids .. " rules?"),
+
+        Label(
+            "Rules with active jobs cannot be deleted.",
+            "muted"
+        ),
+
+        Label(message:get(), "danger"),
+
+        Row({
+            Button("Cancel", closeEditor, busy:get()),
+
+            Button("Delete", function()
+                send(function()
+                    return ar.batchRemove(d.ids)
+                end, {closeEditor = true})
+            end, busy:get()),
+        }),
+    })
+end
+
 -- Main view
 
 local function view()
@@ -808,15 +983,33 @@ local function view()
     local d = editor:get()
 
     local rows = buildRows(snapshot)
+    local keys = selection:get()
+
     local index = 0
     local current
+    local ids = {}
 
     for i, row in ipairs(rows) do
         if row.key == selected:get() then
             index = i
-            current = row
-            break
         end
+
+        if keys[row.key] and row.kind == "group" then
+            current = row
+        end
+    end
+
+    for _, entry in ipairs(snapshot.rules) do
+        if keys["r" .. entry.id] then
+            ids[#ids + 1] = entry.id
+            current = ruleRow(entry)
+        end
+    end
+
+    local multiple = #ids > 1
+
+    if multiple then
+        current = nil
     end
 
     local blocked = busy:get() or not status.running
@@ -899,6 +1092,33 @@ local function view()
             selected = index,
             renderRow = renderRow,
 
+            multiSelect = true,
+            selection = keys,
+
+            getKey = function(row)
+                return row.key
+            end,
+
+            rangeSelectable = function(row)
+                return row.kind == "rule"
+            end,
+
+            toggleKeys = function(row)
+                if row.kind == "rule" then
+                    return {row.key}
+                end
+
+                local result = {}
+
+                for _, entry in ipairs(snapshot.rules) do
+                    if entry.rule.groupId == row.entry.id then
+                        result[#result + 1] = "r" .. entry.id
+                    end
+                end
+
+                return result
+            end,
+
             layout = {
                 basis = 10,
                 flexGrow = 1,
@@ -906,22 +1126,80 @@ local function view()
                 minHeight = 4,
             },
 
-            onChange = function(_, row)
-                selected:set(row.key)
+            onSelectionChange = function(nextKeys, _, row, mode)
+                nextKeys = Rules.copy(nextKeys)
+
+                if mode ~= "single" then
+                    -- Group headers are not batch-edit targets.
+                    for key in pairs(nextKeys) do
+                        if key:sub(1, 1) == "g" then
+                            nextKeys[key] = nil
+                        end
+                    end
+                end
+
+                selected:set(row and row.key or "")
+                selection:set(nextKeys)
             end,
 
             onActivate = function(row)
-                if row.kind == "group" then
-                    toggleGroup(row.entry.id)
-                elseif not blocked then
-                    openRule(row.entry)
+                if multiple then
+                    if not blocked then
+                        openBatch(ids)
+                    end
+
+                elseif current then
+                    if current.kind == "group" then
+                        toggleGroup(current.entry.id)
+                    elseif not blocked then
+                        openRule(current.entry)
+                    end
                 end
             end,
         }),
 
-        details(current),
+        multiple and ui.column({}, {
+            Label(#ids .. " rules selected", "accent"),
+            Label("Ctrl + Click to toggle selection", "muted"),
+            Label("Shift + Click to select a range", "muted"),
+        }) or details(current),
 
-        Row({
+        multiple and Row({
+            Button("Batch Edit", function()
+                openBatch(ids)
+            end, blocked),
+
+            Button("Enable", function()
+                send(function()
+                    return ar.batchUpdate(ids, {
+                        enabled = true,
+                    })
+                end)
+            end, blocked),
+
+            Button("Disable", function()
+                send(function()
+                    return ar.batchUpdate(ids, {
+                        enabled = false,
+                    })
+                end)
+            end, blocked),
+
+            Button("Rebind", function()
+                send(function()
+                    return ar.batchRebind(ids)
+                end)
+            end, blocked),
+
+            Button("Delete", function()
+                openBatch(ids, true)
+            end, blocked),
+
+            Button("Clear", function()
+                selected:set("")
+                selection:set({})
+            end),
+        }) or Row({
             Button("Edit", editSelected,
                 blocked or not current),
 
@@ -973,6 +1251,10 @@ local function view()
             modal = groupEditor(d)
         elseif d.kind == "delete" then
             modal = deleteEditor(d)
+        elseif d.kind == "batch" then
+            modal = batchEditor(d, snapshot)
+        elseif d.kind == "batchDelete" then
+            modal = batchDeleteEditor(d)
         end
     end
 

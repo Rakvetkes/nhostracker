@@ -148,7 +148,9 @@ function Scheduler:sync(state, changedId)
             rt.nextCheck = 0
         end
 
-        if id == changedId then
+        if id == changedId
+            or (type(changedId) == "table"
+                and changedId[id]) then
             rt.nextCheck = 0
 
             if condition.kind == "always" then
@@ -212,7 +214,7 @@ function Scheduler:bind(rt)
     rt.targetLabel = Resource.label(
         rt.target,
         ok and stack or nil
-    )
+    ) or rt.targetLabel
 
     rt.status = "ready"
 end
@@ -385,7 +387,7 @@ function Scheduler:check(rule, rt, paused, canSubmit)
         end
 
         rt.stock = stock
-        rt.conditionLabel = label
+        rt.conditionLabel = label or rt.conditionLabel
         rt.queryError = nil
 
         if condition.kind == "above" then

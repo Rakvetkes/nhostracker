@@ -73,12 +73,69 @@ local function apply(cmd)
         return cmd.id
     end
 
+    if action == "batchRebind" then
+        for _, id in ipairs(cmd.ids) do
+            assert(state.rules[id], "Rule not found")
+        end
+
+        for _, id in ipairs(cmd.ids) do
+            scheduler:rebind(id)
+        end
+
+        changed()
+        return #cmd.ids
+    end
+
     local candidate = Rules.copy(state)
     local id = cmd.id
+    local changedIds
+
+    if action == "batchUpdate" then
+        changedIds = {}
+
+        for _, ruleId in ipairs(cmd.ids) do
+            local rule = assert(
+                candidate.rules[ruleId],
+                "Rule not found: " .. ruleId
+            )
+
+            for key, value in pairs(cmd.patch) do
+                rule[key] = value
+            end
+
+            rule = Rules.validate(rule)
+
+            assert(
+                candidate.groups[rule.groupId],
+                "Group not found"
+            )
+
+            candidate.rules[ruleId] = rule
+            changedIds[ruleId] = true
+        end
+
+        id = #cmd.ids
+
+    elseif action == "batchRemove" then
+        for _, ruleId in ipairs(cmd.ids) do
+            assert(
+                candidate.rules[ruleId],
+                "Rule not found: " .. ruleId
+            )
+
+            assert(
+                not scheduler:snapshot(ruleId).active,
+                "Rule #" .. ruleId .. " has an active job"
+            )
+
+            candidate.rules[ruleId] = nil
+        end
+
+        id = #cmd.ids
 
     -- Group operations
 
-    if action == 'addGroup' then
+    elseif action == 'addGroup' then
         id = candidate.nextGroupId
 
         candidate.nextGroupId = id + 1
@@ -161,7 +218,7 @@ local function apply(cmd)
 
     state = candidate
 
-    local changedId
+    local changedId = changedIds
 
     if action == "add"
         or action == "update"
@@ -387,6 +444,69 @@ local function enqueue(cmd)
     queue[#queue + 1] = cmd
 
     return cmd.ticket
+end
+
+local batchFields = {
+    groupId = true,
+    enabled = true,
+    order = true,
+    amount = true,
+    checkInterval = true,
+    cooldown = true,
+}
+
+local function submitBatch(action, ids, patch)
+    if type(ids) ~= "table" or #ids == 0 then
+        return nil, "No rules selected"
+    end
+
+    local unique = {}
+    local list = {}
+
+    for _, id in ipairs(ids) do
+        if type(id) ~= "number"
+            or id < 1 or id % 1 ~= 0 then
+
+            return nil, "Invalid rule ID"
+        end
+
+        if not unique[id] then
+            unique[id] = true
+            list[#list + 1] = id
+        end
+    end
+
+    if action == "batchUpdate" then
+        if type(patch) ~= "table"
+            or not next(patch) then
+
+            return nil, "No changes specified"
+        end
+
+        for key in pairs(patch) do
+            if not batchFields[key] then
+                return nil, "Invalid field: " .. key
+            end
+        end
+    end
+
+    return enqueue({
+        action = action,
+        ids = list,
+        patch = Rules.copy(patch),
+    })
+end
+
+function Service.batchUpdate(ids, patch)
+    return submitBatch("batchUpdate", ids, patch)
+end
+
+function Service.batchRemove(ids)
+    return submitBatch("batchRemove", ids)
+end
+
+function Service.batchRebind(ids)
+    return submitBatch("batchRebind", ids)
 end
 
 local function submitRule(action, id, rule)

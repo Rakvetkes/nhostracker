@@ -3,6 +3,10 @@ local ui = require("ocui")
 local w = require("widgets")
 local unicode = require("unicode")
 
+local DisplayName = require(
+    "auto-requestor.catalogue.display_name"
+)
+
 local Picker = {}
 Picker.__index = Picker
 
@@ -185,6 +189,10 @@ function Picker:beginEdit(item, fromSearch)
 
         customName = "",
         nbt = item.nbt or "",
+
+        originalDamage = item.damage or 0,
+        originalNBT = item.nbt,
+        originalLabel = item.label,
     })
 end
 
@@ -229,6 +237,7 @@ function Picker:choose(item)
         self:finish({
             kind = "fluid",
             name = item.name,
+            label = item.label,
         })
 
         return
@@ -281,6 +290,18 @@ function Picker:confirm()
     local result = buildResource(draft)
 
     if result then
+        result.label = DisplayName.fromNBT(result.nbt)
+
+        if not result.label
+            and result.damage == draft.originalDamage
+            and (
+                self.fromSearch
+                or result.nbt == draft.originalNBT
+            ) then
+
+            result.label = draft.originalLabel
+        end
+
         self:finish(result)
     end
 end

@@ -67,18 +67,24 @@ end
 -- Resolve the actual display name.
 
 function Resource.label(resource, stack)
-    if stack then
-        if resource.kind == "fluid"
-            and stack.fluidDrop then
+    if not stack then return nil end
 
-            return stack.fluidDrop.label
-                or resource.name
-        end
+    local label
 
-        return stack.label or resource.name
+    if resource.kind == "fluid" then
+        label = stack.fluidDrop
+            and stack.fluidDrop.label
+    else
+        label = stack.label
     end
 
-    return resource.name
+    if type(label) == "string"
+        and label:match("%S") then
+
+        return label
+    end
+
+    return nil
 end
 
 -- Return stock and display name.
@@ -87,7 +93,7 @@ function Resource.stock(me, resource)
     local stack = Resource.lookup(me, resource)
 
     if not stack then
-        return 0, Resource.label(resource)
+        return 0, nil
     end
 
     assert(type(stack.size) == "number",
