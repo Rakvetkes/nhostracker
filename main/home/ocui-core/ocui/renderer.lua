@@ -225,7 +225,21 @@ function Canvas:fill(x, y, w, h, ch, fg, bg)
     m.CellAllocations = m.CellAllocations + 1
     m.FillCells = m.FillCells + math.max(0, x2-x1+1)*math.max(0, y2-y1+1)
   end
-  for yy = y1, y2 do for xx = x1, x2 do self:_put(xx, yy, ch, fg, bg, 1, shared) end end
+  if x1 > x2 or y1 > y2 then return self end
+
+  -- Clipping is already resolved. Only wide glyphs crossing either edge
+  -- need clearing; pairs wholly inside the rectangle are overwritten.
+  local r = self.renderer
+  local desired, stride = r.desired, r.width
+  local left, right = self.originX+x1-1, self.originX+x2-1
+  local top, bottom = self.originY+y1-1, self.originY+y2-1
+  for yy = top, bottom do
+    local base = (yy-1)*stride
+    local first, last = base+left, base+right
+    if desired[first].width == 0 then r:_clearFootprint(left, yy) end
+    if desired[last].width == 2 then r:_clearFootprint(right, yy) end
+    for i = first, last do desired[i] = shared end
+  end
   return self
 end
 
