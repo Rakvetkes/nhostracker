@@ -513,6 +513,24 @@ local function selectResource(key, labelKey)
     end, "all")
 end
 
+local function copyConditionToTarget()
+    local draft = editor:get()
+
+    if not draft or draft.conditionKind == "always"
+        or not draft.conditionResource
+        or busy:get() then
+        return
+    end
+
+    local nextDraft = Rules.copy(draft)
+
+    nextDraft.target = Rules.copy(draft.conditionResource)
+    nextDraft.targetLabel = draft.conditionLabel
+        or draft.conditionResource.label
+
+    editor:set(nextDraft)
+end
+
 local function withLabel(resource, label)
     if not resource then return nil end
 
@@ -693,6 +711,14 @@ local function ruleEditor(d, snapshot)
         Button("Select target", function()
             selectResource("target", "targetLabel")
         end),
+
+        Button(
+            "Use Condition Item",
+            copyConditionToTarget,
+            busy:get()
+                or d.conditionKind == "always"
+                or not d.conditionResource
+        ),
 
         Field("Amount", "amount", d.amount, true),
     })
