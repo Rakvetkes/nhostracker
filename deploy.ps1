@@ -77,7 +77,7 @@ function Write-Manifest([string]$Path, [hashtable]$Entries) {
     $temp = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
     try {
         [IO.File]::WriteAllText($temp, $json, ([System.Text.UTF8Encoding]::new($false)))
-        if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temp, $Path, $null) }
+        if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temp, $Path, [NullString]::Value) }
         else { [IO.File]::Move($temp, $Path) }
     } finally {
         if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }

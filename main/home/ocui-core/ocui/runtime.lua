@@ -100,16 +100,55 @@ function Runtime:_checkSize(force)
   end
   if depth~=self.depth then self.depth=depth; self:invalidateScreen() end
 end
-local function paint(node, renderer)
+local PAINT_OPERATIONS = {"Clear", "Fill", "Text", "Set", "MeasureText", "HalfPixel"}
+local PAINT_COUNTERS = {"FillCells", "TextChars", "WidthQueries", "CellAllocations",
+  "PutCalls", "PaintedNodes", "WideClears"}
+
+local function newPaintMetrics()
+  local m = {times={}, calls={}, widgets={}}
+  for _, name in ipairs(PAINT_OPERATIONS) do m.times[name], m.calls[name] = 0, 0 end
+  for _, name in ipairs(PAINT_COUNTERS) do m[name] = 0 end
+  return m
+end
+
+local function paint(node, renderer, m)
   if node.props.hidden or not node.bounds or node.bounds.width==0 or node.bounds.height==0 then return end
   if node.type.paint or node.props.paint then
     local b,c=node.bounds,node.clip or node.bounds
     local canvas=renderer:canvas(b):clip({x=c.x-b.x+1,y=c.y-b.y+1,width=c.width,height=c.height})
     local draw = node.props.paint or node.type.paint
-    draw(node, canvas, node.ctx)
+    if m then
+      local started = os.clock()
+      draw(node, canvas, node.ctx)
+      local elapsed = os.clock() - started
+      local name = node.type.name or "node"
+      m.widgets[name] = (m.widgets[name] or 0) + elapsed
+      m.PaintedNodes = m.PaintedNodes + 1
+    else
+      draw(node, canvas, node.ctx)
+    end
   end
-  for _,child in ipairs(node.children) do paint(child,renderer) end
+  for _,child in ipairs(node.children) do paint(child,renderer,m) end
 end
+
+local function reportPaint(p, epoch, m, elapsed)
+  local total = 0
+  for _, name in ipairs(PAINT_OPERATIONS) do
+    local t = m.times[name]
+    total = total + t
+    p.observe("OCUI.Paint." .. name .. ".cpu", epoch, t)
+    p.observe("OCUI.Paint." .. name .. "Calls", epoch, m.calls[name])
+  end
+  p.observe("OCUI.Paint.Other.cpu", epoch, math.max(0, elapsed - total))
+  for _, name in ipairs(PAINT_COUNTERS) do
+    p.observe("OCUI.Paint." .. name, epoch, m[name])
+  end
+  -- Widget totals include their Canvas calls; do not add them to primitive totals.
+  for name, t in pairs(m.widgets) do
+    p.observe("OCUI.Paint.Widget." .. name .. ".cpu", epoch, t)
+  end
+end
+
 function Runtime:_frame()
   local p = self.options.profiler or NO_PROFILER
   local frameStarted = self.clock()
@@ -153,15 +192,21 @@ function Runtime:_frame()
 
   -- Paint
   e, w, c = p.begin()
+  local m = e and newPaintMetrics()
+  local paintStarted = m and os.clock()
+  self.renderer._paintMetrics = m or nil
 
   self.renderer:begin(
     Theme.get(self.theme, "foreground", 0xFFFFFF),
     Theme.get(self.theme, "background", 0)
   )
 
-  paint(self.root, self.renderer)
+  paint(self.root, self.renderer, m)
 
+  local paintElapsed = m and (os.clock() - paintStarted)
+  self.renderer._paintMetrics = nil
   p.finish("OCUI.Paint", e, w, c)
+  if m then reportPaint(p, e, m, paintElapsed) end
 
   -- GPU flush
   e, w, c = p.begin()

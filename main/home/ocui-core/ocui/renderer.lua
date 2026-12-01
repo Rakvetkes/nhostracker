@@ -100,6 +100,8 @@ function Renderer:begin(fg, bg)
   -- tables on small OC machines; committed frames hold only a shallow array.
   local blank = cell(" ", self.foreground, self.background, 1)
   local count = self.width*self.height
+  local m = self._paintMetrics
+  if m then m.CellAllocations = m.CellAllocations + 1 end
   for i = 1, count do self.desired[i] = blank end
   for i = count+1, #self.desired do self.desired[i] = nil end
   return self
@@ -129,6 +131,11 @@ function Renderer:_clearFootprint(x, y)
   if old.width == 0 then i, x = i-1, x-1; old = self.desired[i] end
   if old.width == 2 then
     -- A GPU glyph is atomic: covering either half removes the old pair.
+    local m = self._paintMetrics
+    if m then
+      m.WideClears = m.WideClears + 1
+      m.CellAllocations = m.CellAllocations + 2
+    end
     self.desired[i] = cell(" ", old.foreground, old.background, 1)
     self.desired[i+1] = cell(" ", old.foreground, old.background, 1)
   end
@@ -142,6 +149,12 @@ function Canvas:_put(x, y, ch, fg, bg, w, shared)
   r:_clearFootprint(x, y)
   if w == 2 then r:_clearFootprint(x+1, y) end
   local i = (y-1)*r.width+x
+  local m = r._paintMetrics
+  if m then
+    m.PutCalls = m.PutCalls + 1
+    if not shared then m.CellAllocations = m.CellAllocations + 1 end
+    if w == 2 then m.CellAllocations = m.CellAllocations + 1 end
+  end
   r.desired[i] = shared or cell(ch, fg, bg, w)
   if w == 2 then r.desired[i+1] = cell("", fg, bg, 0) end
   return true
@@ -151,6 +164,8 @@ function Canvas:set(x, y, ch, fg, bg)
   integer(x, "x", -math.huge); integer(y, "y", -math.huge)
   assert(type(ch) == "string" and utf8.len(ch) == 1, "set expects exactly one UTF-8 code point")
   fg, bg = color(fg or self.renderer.foreground), color(bg or self.renderer.background)
+  local m = self.renderer._paintMetrics
+  if m then m.WidthQueries = m.WidthQueries + 1 end
   local w = self.renderer.unicode.charWidth(ch)
   assert(w == 0 or w == 1 or w == 2, "unsupported character width")
   return self:_put(x, y, ch, fg, bg, w)
@@ -161,9 +176,14 @@ function Canvas:text(x, y, s, fg, bg)
   assert(type(s) == "string", "text expects a string")
   fg, bg = color(fg or self.renderer.foreground), color(bg or self.renderer.background)
   local initialX = x
+  local m = self.renderer._paintMetrics
   for ch in chars(s) do
     if ch == "\n" then x, y = initialX, y+1
     elseif ch ~= "\r" then
+      if m then
+        m.TextChars = m.TextChars + 1
+        m.WidthQueries = m.WidthQueries + 1
+      end
       local w = self.renderer.unicode.charWidth(ch)
       assert(w == 0 or w == 1 or w == 2, "unsupported character width")
       self:_put(x, y, ch, fg, bg, w)
@@ -175,9 +195,13 @@ end
 
 function Canvas:measureText(s)
   local w, line, h = 0, 0, 1
+  local m = self.renderer._paintMetrics
   for ch in chars(s) do
     if ch == "\n" then w, line, h = math.max(w, line), 0, h+1
-    elseif ch ~= "\r" then line = line+self.renderer.unicode.charWidth(ch) end
+    elseif ch ~= "\r" then
+      if m then m.WidthQueries = m.WidthQueries + 1 end
+      line = line+self.renderer.unicode.charWidth(ch)
+    end
   end
   return math.max(w, line), h
 end
@@ -195,6 +219,12 @@ function Canvas:fill(x, y, w, h, ch, fg, bg)
   local x2 = math.min(x+w-1, c.x+c.width-self.originX)
   local y2 = math.min(y+h-1, c.y+c.height-self.originY)
   local shared = cell(ch, fg, bg, 1)
+  local m = self.renderer._paintMetrics
+  if m then
+    m.WidthQueries = m.WidthQueries + 1
+    m.CellAllocations = m.CellAllocations + 1
+    m.FillCells = m.FillCells + math.max(0, x2-x1+1)*math.max(0, y2-y1+1)
+  end
   for yy = y1, y2 do for xx = x1, x2 do self:_put(xx, yy, ch, fg, bg, 1, shared) end end
   return self
 end
@@ -271,5 +301,27 @@ function Renderer:flush()
   for i, c in ipairs(self.desired) do self.committed[i] = c end
   return stats
 end
+
+-- Time public drawing primitives only, never the per-cell helpers.
+-- The metrics table is present only during a profiled runtime Paint phase.
+local function instrument(owner, method, name, getRenderer)
+  local original = owner[method]
+  owner[method] = function(self, ...)
+    local m = getRenderer(self)._paintMetrics
+    if not m then return original(self, ...) end
+    local started = os.clock()
+    local result = table.pack(original(self, ...))
+    m.times[name] = m.times[name] + (os.clock() - started)
+    m.calls[name] = m.calls[name] + 1
+    return table.unpack(result, 1, result.n)
+  end
+end
+local function rendererOf(canvas) return canvas.renderer end
+instrument(Renderer, "begin", "Clear", function(r) return r end)
+instrument(Canvas, "fill", "Fill", rendererOf)
+instrument(Canvas, "text", "Text", rendererOf)
+instrument(Canvas, "set", "Set", rendererOf)
+instrument(Canvas, "measureText", "MeasureText", rendererOf)
+instrument(Canvas, "halfPixel", "HalfPixel", rendererOf)
 
 return Renderer
