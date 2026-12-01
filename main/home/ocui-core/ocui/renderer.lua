@@ -5,8 +5,9 @@ local Canvas = {}
 Canvas.__index = Canvas
 
 local function integer(n, name, low)
-  assert(type(n) == "number" and n > -math.huge and n < math.huge and n == math.floor(n) and n >= (low or 1),
-    (name or "coordinate") .. " must be an integer >= " .. (low or 1))
+  if not (type(n) == "number" and n > -math.huge and n < math.huge and n == math.floor(n) and n >= (low or 1)) then
+    error((name or "coordinate") .. " must be an integer >= " .. (low or 1), 2)
+  end
   return n
 end
 
@@ -51,9 +52,48 @@ local function cell(ch, fg, bg, w)
   return {char = ch, foreground = fg, background = bg, width = w}
 end
 
-local function equal(a, b)
-  return a and b and a.char == b.char and a.foreground == b.foreground and
-    a.background == b.background and a.width == b.width
+-- Fixed-size caches: at most 512 widths and 8 colour pairs of 128 glyphs.
+-- Cells are immutable; eviction does not invalidate existing frame references.
+local function charWidth(r, ch)
+  local cache = r._widthCache
+  local w = cache[ch]
+  if w ~= nil then return w end
+  local m = r._paintMetrics
+  if m then m.WidthQueries = m.WidthQueries + 1 end
+  w = r.unicode.charWidth(ch)
+  if r._cacheWidths and r._widthCount < 512 then
+    cache[ch], r._widthCount = w, r._widthCount + 1
+  end
+  return w
+end
+
+local function colourBucket(r, fg, bg)
+  local key = fg*0x1000000+bg
+  local bucket = r._cellCache[key]
+  if bucket then return bucket end
+  local slot = r._cellSlot
+  local old = r._cellKeys[slot]
+  if old then r._cellCache[old] = nil end
+  bucket = {fg=fg, bg=bg, cells={}, count=0}
+  r._cellCache[key], r._cellKeys[slot] = bucket, key
+  r._cellSlot = slot % 8 + 1
+  return bucket
+end
+
+local function newSingle(r, bucket, key, ch)
+  local c = cell(ch, bucket.fg, bucket.bg, 1)
+  if bucket.count < 128 then
+    bucket.cells[key], bucket.count = c, bucket.count+1
+  end
+  local m = r._paintMetrics
+  if m then m.CellAllocations = m.CellAllocations+1 end
+  return c
+end
+
+local function singleCell(r, ch, fg, bg)
+  local bucket = colourBucket(r, fg, bg)
+  local key = #ch == 1 and ch:byte() or ch
+  return bucket.cells[key] or newSingle(r, bucket, key, ch)
 end
 
 local function intersect(a, b)
@@ -75,6 +115,10 @@ function Renderer.new(gpu, opts)
     foreground = color(opts.foreground or 0xFFFFFF), background = color(opts.background or 0),
     committed = {}, desired = {}, _fg = nil, _bg = nil}, Renderer)
   assert(type(self.unicode.charWidth) == "function", "unicode.charWidth is required")
+  -- An injected width provider may have non-standard ASCII or mutable widths.
+  self._cacheWidths = not opts.unicode
+  self._widthCache, self._widthCount = {}, 0
+  self._cellCache, self._cellKeys, self._cellSlot = {}, {}, 1
   self:resize(w, h)
   return self
 end
@@ -98,10 +142,8 @@ function Renderer:begin(fg, bg)
   self.desired = self.desired or {}
   -- Cell records are immutable. Sharing the clear cell avoids thousands of
   -- tables on small OC machines; committed frames hold only a shallow array.
-  local blank = cell(" ", self.foreground, self.background, 1)
+  local blank = singleCell(self, " ", self.foreground, self.background)
   local count = self.width*self.height
-  local m = self._paintMetrics
-  if m then m.CellAllocations = m.CellAllocations + 1 end
   for i = 1, count do self.desired[i] = blank end
   for i = count+1, #self.desired do self.desired[i] = nil end
   return self
@@ -132,12 +174,9 @@ function Renderer:_clearFootprint(x, y)
   if old.width == 2 then
     -- A GPU glyph is atomic: covering either half removes the old pair.
     local m = self._paintMetrics
-    if m then
-      m.WideClears = m.WideClears + 1
-      m.CellAllocations = m.CellAllocations + 2
-    end
-    self.desired[i] = cell(" ", old.foreground, old.background, 1)
-    self.desired[i+1] = cell(" ", old.foreground, old.background, 1)
+    if m then m.WideClears = m.WideClears + 1 end
+    local blank = singleCell(self, " ", old.foreground, old.background)
+    self.desired[i], self.desired[i+1] = blank, blank
   end
 end
 
@@ -146,17 +185,20 @@ function Canvas:_put(x, y, ch, fg, bg, w, shared)
   x, y = self.originX+x-1, self.originY+y-1
   if w < 1 or y < clip.y or y >= clip.y+clip.height or
     x < clip.x or x+w > clip.x+clip.width then return false end
-  r:_clearFootprint(x, y)
-  if w == 2 then r:_clearFootprint(x+1, y) end
   local i = (y-1)*r.width+x
+  if r.desired[i].width ~= 1 then r:_clearFootprint(x, y) end
+  if w == 2 and r.desired[i+1].width ~= 1 then r:_clearFootprint(x+1, y) end
   local m = r._paintMetrics
   if m then
     m.PutCalls = m.PutCalls + 1
-    if not shared then m.CellAllocations = m.CellAllocations + 1 end
-    if w == 2 then m.CellAllocations = m.CellAllocations + 1 end
+    if w == 2 then m.CellAllocations = m.CellAllocations + 2 end
   end
-  r.desired[i] = shared or cell(ch, fg, bg, w)
-  if w == 2 then r.desired[i+1] = cell("", fg, bg, 0) end
+  if w == 1 then
+    r.desired[i] = shared or singleCell(r, ch, fg, bg)
+  else
+    r.desired[i] = shared or cell(ch, fg, bg, w)
+    r.desired[i+1] = cell("", fg, bg, 0)
+  end
   return true
 end
 
@@ -164,9 +206,7 @@ function Canvas:set(x, y, ch, fg, bg)
   integer(x, "x", -math.huge); integer(y, "y", -math.huge)
   assert(type(ch) == "string" and utf8.len(ch) == 1, "set expects exactly one UTF-8 code point")
   fg, bg = color(fg or self.renderer.foreground), color(bg or self.renderer.background)
-  local m = self.renderer._paintMetrics
-  if m then m.WidthQueries = m.WidthQueries + 1 end
-  local w = self.renderer.unicode.charWidth(ch)
+  local w = charWidth(self.renderer, ch)
   assert(w == 0 or w == 1 or w == 2, "unsupported character width")
   return self:_put(x, y, ch, fg, bg, w)
 end
@@ -175,16 +215,36 @@ function Canvas:text(x, y, s, fg, bg)
   integer(x, "x", -math.huge); integer(y, "y", -math.huge)
   assert(type(s) == "string", "text expects a string")
   fg, bg = color(fg or self.renderer.foreground), color(bg or self.renderer.background)
+  local r, clip = self.renderer, self._clip
+  local m = r._paintMetrics
+  -- Single-line printable ASCII has width one. Clip once and clear only
+  -- wide glyphs crossing the two edges, exactly as in fill().
+  if r._cacheWidths and not s:find("[^ -~]") then
+    local len = #s
+    if m then m.TextChars = m.TextChars + len end
+    local ax, ay = self.originX+x-1, self.originY+y-1
+    if ay < clip.y or ay >= clip.y+clip.height then return self end
+    local first = math.max(1, clip.x-ax+1)
+    local last = math.min(len, clip.x+clip.width-ax)
+    if first > last then return self end
+    local desired = r.desired
+    local base = (ay-1)*r.width+ax-1
+    if desired[base+first].width == 0 then r:_clearFootprint(ax+first-1, ay) end
+    if desired[base+last].width == 2 then r:_clearFootprint(ax+last-1, ay) end
+    local bucket = colourBucket(r, fg, bg)
+    local cells = bucket.cells
+    for i = first, last do
+      local b = s:byte(i)
+      desired[base+i] = cells[b] or newSingle(r, bucket, b, string.char(b))
+    end
+    return self
+  end
   local initialX = x
-  local m = self.renderer._paintMetrics
   for ch in chars(s) do
     if ch == "\n" then x, y = initialX, y+1
     elseif ch ~= "\r" then
-      if m then
-        m.TextChars = m.TextChars + 1
-        m.WidthQueries = m.WidthQueries + 1
-      end
-      local w = self.renderer.unicode.charWidth(ch)
+      if m then m.TextChars = m.TextChars + 1 end
+      local w = charWidth(r, ch)
       assert(w == 0 or w == 1 or w == 2, "unsupported character width")
       self:_put(x, y, ch, fg, bg, w)
       x = x+w
@@ -194,13 +254,13 @@ function Canvas:text(x, y, s, fg, bg)
 end
 
 function Canvas:measureText(s)
+  local r = self.renderer
+  if r._cacheWidths and not s:find("[^ -~]") then return #s, 1 end
   local w, line, h = 0, 0, 1
-  local m = self.renderer._paintMetrics
   for ch in chars(s) do
     if ch == "\n" then w, line, h = math.max(w, line), 0, h+1
     elseif ch ~= "\r" then
-      if m then m.WidthQueries = m.WidthQueries + 1 end
-      line = line+self.renderer.unicode.charWidth(ch)
+      line = line+charWidth(r, ch)
     end
   end
   return math.max(w, line), h
@@ -210,7 +270,7 @@ function Canvas:fill(x, y, w, h, ch, fg, bg)
   integer(x, "x", -math.huge); integer(y, "y", -math.huge)
   integer(w, "width", 0); integer(h, "height", 0)
   ch = ch or " "
-  assert(type(ch) == "string" and utf8.len(ch) == 1 and self.renderer.unicode.charWidth(ch) == 1,
+  assert(type(ch) == "string" and utf8.len(ch) == 1 and charWidth(self.renderer, ch) == 1,
     "fill character must have display width one")
   fg, bg = color(fg or self.renderer.foreground), color(bg or self.renderer.background)
   -- Iterate only the visible rectangle even when callers use large geometry.
@@ -218,11 +278,9 @@ function Canvas:fill(x, y, w, h, ch, fg, bg)
   local x1, y1 = math.max(x, c.x-self.originX+1), math.max(y, c.y-self.originY+1)
   local x2 = math.min(x+w-1, c.x+c.width-self.originX)
   local y2 = math.min(y+h-1, c.y+c.height-self.originY)
-  local shared = cell(ch, fg, bg, 1)
+  local shared = singleCell(self.renderer, ch, fg, bg)
   local m = self.renderer._paintMetrics
   if m then
-    m.WidthQueries = m.WidthQueries + 1
-    m.CellAllocations = m.CellAllocations + 1
     m.FillCells = m.FillCells + math.max(0, x2-x1+1)*math.max(0, y2-y1+1)
   end
   if x1 > x2 or y1 > y2 then return self end
@@ -272,47 +330,79 @@ local function call(gpu, method, ...)
   local ok, why = gpu[method](...)
   -- OC normally returns nil,reason for operational failures (e.g. low energy).
   -- Color setters return the previous numeric color, including zero.
-  assert(ok ~= nil and ok ~= false, "GPU " .. method .. " failed: " .. tostring(why))
+  if ok == nil or ok == false then error("GPU " .. method .. " failed: " .. tostring(why), 2) end
 end
 
 function Renderer:flush()
   local stats = {setCalls = 0, colorCalls = 0, cells = 0}
   local ok, failure = xpcall(function()
     local w = self.width
+    local desired, committed = self.desired, self.committed
     local dirty = self._dirty or {}
     self._dirty = dirty
     for y = 1, self.height do
       local base = (y-1)*w
-      for x = 1, w do dirty[x] = not equal(self.desired[base+x], self.committed[base+x]) end
-      -- A dirty continuation always redraws its lead. Old wide glyphs must also
-      -- redraw both destinations because physical writes may erase their pair.
+      local first, last, count = w+1, 0, 0
       for x = 1, w do
-        local new, old = self.desired[base+x], self.committed[base+x]
-        if new.width == 2 and (dirty[x] or dirty[x+1]) then dirty[x], dirty[x+1] = true, true end
-        if old and old.width == 2 and (dirty[x] or dirty[x+1]) then dirty[x], dirty[x+1] = true, true end
-        if new.width == 0 and dirty[x] then dirty[x-1] = true end
+        local new, old = desired[base+x], committed[base+x]
+        local changed = new ~= old and (not old or new.char ~= old.char or
+          new.foreground ~= old.foreground or new.background ~= old.background or new.width ~= old.width)
+        dirty[x] = changed
+        if changed then
+          if first > x then first = x end
+          last = x
+          count = count+1
+        end
       end
-      local x = 1
-      while x <= w do
-        local c = self.desired[base+x]
-        if not dirty[x] or c.width == 0 then x = x+1
-        else
-          local start, fg, bg, run = x, c.foreground, c.background, {}
-          while x <= w do
-            c = self.desired[base+x]
-            if not dirty[x] or c.foreground ~= fg or c.background ~= bg then break end
-            if c.width > 0 then run[#run+1] = c.char; x = x+c.width else x = x+1 end
+      -- Unchanged rows require no wide-character scan or GPU run building.
+      if last > 0 then
+        -- Dirty cells propagate across old and new wide-glyph edges. Expand
+        -- the entire connected span (including a possible leftward chain).
+        local x = first
+        while count < w and x <= last do
+          if dirty[x] then
+            local left, right = x, x
+            while left > 1 do
+              local i = base+left-1
+              local old = committed[i]
+              if desired[i].width ~= 2 and (not old or old.width ~= 2) then break end
+              left = left-1
+            end
+            while right < w do
+              local i = base+right
+              local old = committed[i]
+              if not dirty[right+1] and desired[i].width ~= 2 and (not old or old.width ~= 2) then break end
+              right = right+1
+            end
+            if left < first then first = left end
+            if right > last then last = right end
+            for j = left, right do dirty[j] = true end
+            x = right+1
+          else x = x+1 end
+        end
+        x = first
+        while x <= last do
+          local c = desired[base+x]
+          if not dirty[x] or c.width == 0 then x = x+1
+          else
+            local start, fg, bg, run = x, c.foreground, c.background, {}
+            while x <= last do
+              c = desired[base+x]
+              if not dirty[x] or c.foreground ~= fg or c.background ~= bg then break end
+              if c.width > 0 then run[#run+1] = c.char; x = x+c.width else x = x+1 end
+            end
+            if self._fg ~= fg then call(self.gpu, "setForeground", fg, false); self._fg = fg; stats.colorCalls = stats.colorCalls+1 end
+            if self._bg ~= bg then call(self.gpu, "setBackground", bg, false); self._bg = bg; stats.colorCalls = stats.colorCalls+1 end
+            call(self.gpu, "set", start, y, table.concat(run))
+            stats.setCalls, stats.cells = stats.setCalls+1, stats.cells+x-start
+            -- Equal committed cells may retain their old immutable references.
+            for j = base+start, base+x-1 do committed[j] = desired[j] end
           end
-          if self._fg ~= fg then call(self.gpu, "setForeground", fg, false); self._fg = fg; stats.colorCalls = stats.colorCalls+1 end
-          if self._bg ~= bg then call(self.gpu, "setBackground", bg, false); self._bg = bg; stats.colorCalls = stats.colorCalls+1 end
-          call(self.gpu, "set", start, y, table.concat(run))
-          stats.setCalls, stats.cells = stats.setCalls+1, stats.cells+x-start
         end
       end
     end
   end, debug.traceback)
   if not ok then self:invalidate(); error(failure, 0) end
-  for i, c in ipairs(self.desired) do self.committed[i] = c end
   return stats
 end
 
