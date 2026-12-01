@@ -1,7 +1,8 @@
+
 # Runtime directories
-/mnt/
-/tmp/
-/var/log/
+mnt/
+tmp/
+**/var/log/
 
 # Runtime data
 *.log
@@ -15,8 +16,9 @@ profile*.txt
 *.idx
 *.csv
 
-# Machine-specific data
-/etc/hostname
+# Machine-specific configuration
+**/etc/hostname
+/deploy.local.ps1
 
 # Host OS metadata
 .DS_Store
