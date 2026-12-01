@@ -2,7 +2,7 @@
 local component = require("component")
 local computer = require("computer")
 local thread = require("thread")
-local log = require("system.logger").get("CJ")
+local log = require("system.remote_logger").get("CJ")
 local profiler = require("system.profiler")
 
 local Cleanup = require("crafting-janitor.cleanup")
