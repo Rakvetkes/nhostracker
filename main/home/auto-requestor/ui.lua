@@ -569,7 +569,11 @@ local function saveRule()
         cooldown = tonumber(d.cooldown),
     }
 
-    if not rule.order or not rule.checkInterval then
+    if not rule.order
+        or (
+            d.conditionKind ~= "always"
+            and not rule.checkInterval
+        ) then
         message:set("Invalid numeric field")
         return
     end
@@ -726,21 +730,30 @@ local function ruleEditor(d, snapshot)
     children[#children + 1] =
         Label("SCHEDULING", "accent")
 
-    children[#children + 1] = Row({
-        Field(
+    local scheduling = {}
+
+    if d.conditionKind ~= "always" then
+        scheduling[#scheduling + 1] = Field(
             "Check interval (s)",
             "checkInterval",
             d.checkInterval
-        ),
+        )
+    end
 
-        Field(
-            "Cooldown (s)",
-            "cooldown",
-            d.cooldown
-        ),
+    scheduling[#scheduling + 1] = Field(
+        "Cooldown (s)",
+        "cooldown",
+        d.cooldown
+    )
 
-        Field("Order", "order", d.order, true),
-    })
+    scheduling[#scheduling + 1] = Field(
+        "Order",
+        "order",
+        d.order,
+        true
+    )
+
+    children[#children + 1] = Row(scheduling)
 
     children[#children + 1] = Label(
         message:get(), "muted"
@@ -881,7 +894,10 @@ local function details(row)
     return ui.column({}, {
         Label(
             "Rule #" .. e.id
-            .. " | Check: " .. r.checkInterval .. "s"
+            .. " | Check: "
+            .. (r.condition.kind == "always"
+                and "N/A"
+                or (tostring(r.checkInterval) .. "s"))
             .. " | Cooldown: " .. r.cooldown .. "s"
             .. " | Craftable: "
             .. (rt.bound and "Bound" or "Unbound")

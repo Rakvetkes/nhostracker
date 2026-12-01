@@ -4,6 +4,7 @@ local component = require("component")
 
 local Resource = require("auto-requestor.resource")
 local Pool = require("auto-requestor.craftable_pool")
+local profiler = require("system.profiler")
 
 local Scheduler = {}
 Scheduler.__index = Scheduler
@@ -24,6 +25,9 @@ function Scheduler.new(config)
 
         nextBind = 0,
         nextRequest = 0,
+
+        requestQueue = {},
+        queued = {},
     }, Scheduler)
 end
 
@@ -47,6 +51,8 @@ function Scheduler:refreshME()
     if address == self.address then
         return false
     end
+
+    self:clearRequests()
 
     if self.pool then
         self.pool:clear()
@@ -85,6 +91,7 @@ function Scheduler:sync(state, changedId)
 
     for id, rt in pairs(self.runtime) do
         if not state.rules[id] then
+            self:dequeueRequest(id)
             self:release(rt)
             self.runtime[id] = nil
         end
@@ -151,6 +158,8 @@ function Scheduler:sync(state, changedId)
         if id == changedId
             or (type(changedId) == "table"
                 and changedId[id]) then
+
+            self:dequeueRequest(id)
             rt.nextCheck = 0
 
             if condition.kind == "always" then
@@ -182,6 +191,8 @@ function Scheduler:rebind(id)
         self.runtime[id],
         "Rule not found"
     )
+
+    self:dequeueRequest(id) -- 新增
 
     self:release(rt)
 
@@ -302,6 +313,78 @@ end
 
 -- Crafting request
 
+function Scheduler:enqueueRequest(id)
+    if self.queued[id] then
+        return
+    end
+
+    self.queued[id] = true
+    self.requestQueue[#self.requestQueue + 1] = id
+end
+
+function Scheduler:dequeueRequest(id)
+    if not self.queued[id] then
+        return
+    end
+
+    self.queued[id] = nil
+
+    for i, queuedId in ipairs(self.requestQueue) do
+        if queuedId == id then
+            table.remove(self.requestQueue, i)
+            return
+        end
+    end
+end
+
+function Scheduler:clearRequests()
+    self.requestQueue = {}
+    self.queued = {}
+end
+
+function Scheduler:dispatch(paused, canSubmit)
+    if paused or not self.me then
+        return false
+    end
+
+    local now = computer.uptime()
+
+    if now < self.nextRequest
+        or not canSubmit() then
+
+        return false
+    end
+
+    local id = self.requestQueue[1]
+
+    if not id then
+        return false
+    end
+
+    local rule = self.state.rules[id]
+    local rt = self.runtime[id]
+
+    -- Queue entries have already been reconciled.
+
+    if rule.condition.kind ~= "always"
+        and now >= rt.nextCheck then
+
+        -- Wait for the round-robin checker
+        -- to refresh the condition.
+        return false
+    end
+
+    self:dequeueRequest(id)
+
+    local e, w, c = profiler.begin()
+
+    self:request(rule, rt)
+
+    profiler.finish("AR.Request", e, w, c)
+
+    return true
+end
+
 function Scheduler:request(rule, rt)
     local now = computer.uptime()
 
@@ -354,7 +437,7 @@ end
 
 -- Condition evaluation
 
-function Scheduler:check(rule, rt, paused, canSubmit)
+function Scheduler:check(rule, rt)
     local condition = rule.condition
 
     rt.lastCheck = computer.uptime()
@@ -366,76 +449,113 @@ function Scheduler:check(rule, rt, paused, canSubmit)
     rt.nextCheck = rt.lastCheck
         + rule.checkInterval
 
-    if condition.kind == "always" then
+    local ok, stock, label = pcall(
+        Resource.stock,
+        self.me,
+        condition.resource
+    )
+
+    if not ok then
+        rt.stock = nil
+        rt.conditionMet = nil
+        rt.queryError = tostring(stock)
+        return
+    end
+
+    rt.stock = stock
+    rt.conditionLabel = label or rt.conditionLabel
+    rt.queryError = nil
+
+    if condition.kind == "above" then
+        rt.conditionMet =
+            stock > condition.threshold
+    else
+        rt.conditionMet =
+            stock < condition.threshold
+    end
+end
+
+function Scheduler:reconcileRequest(id, paused, now)
+    local rule = self.state.rules[id]
+    local rt = self.runtime[id]
+    local group = self.state.groups[rule.groupId]
+
+    local oldStatus = rt.status
+    local wasQueued = self.queued[id] == true
+
+    if rule.condition.kind == "always" then
         rt.stock = nil
         rt.conditionMet = true
         rt.queryError = nil
-
-    else
-        local ok, stock, label = pcall(
-            Resource.stock,
-            self.me,
-            condition.resource
-        )
-
-        if not ok then
-            rt.stock = nil
-            rt.conditionMet = nil
-            rt.queryError = tostring(stock)
-            rt.status = "query_error"
-            return
-        end
-
-        rt.stock = stock
-        rt.conditionLabel = label or rt.conditionLabel
-        rt.queryError = nil
-
-        if condition.kind == "above" then
-            rt.conditionMet =
-                stock > condition.threshold
-        else
-            rt.conditionMet =
-                stock < condition.threshold
-        end
     end
 
-    if rt.job then
-        rt.status = rt.jobError
+    local status
+
+    if not rule.enabled or not group.enabled then
+        status = "disabled"
+
+    elseif not self.me then
+        status = "no_interface"
+
+    elseif rt.job then
+        status = rt.jobError
             and "job_error"
             or "crafting"
-        return
+
+    elseif not rt.craftable then
+        status = "unbound"
+
+    elseif rt.queryError then
+        status = "query_error"
+
+    elseif rt.conditionMet == nil then
+        status = "ready"
+
+    elseif not rt.conditionMet then
+        status = "waiting"
+
+    elseif now < rt.nextRequest then
+        status = "cooldown"
+
+    else
+        local fresh =
+            rule.condition.kind == "always"
+            or now < rt.nextCheck
+
+        if fresh or self.queued[id] then
+            self:enqueueRequest(id)
+
+            status = paused
+                and "paused"
+                or "queued"
+        else
+            status = "ready"
+        end
     end
 
-    if not rt.craftable then
-        rt.status = "unbound"
-        return
+    if status ~= "queued"
+        and status ~= "paused" then
+
+        self:dequeueRequest(id)
     end
 
-    if paused then
-        rt.status = "paused"
-        return
-    end
+    rt.status = status
 
-    if not rt.conditionMet then
-        rt.status = "waiting"
-        return
-    end
+    return oldStatus ~= rt.status
+        or wasQueued ~= (self.queued[id] == true)
+end
 
+function Scheduler:reconcileRequests(paused)
+    local changed = false
     local now = computer.uptime()
 
-    if now < rt.nextRequest then
-        rt.status = "cooldown"
-        return
+    for _, id in ipairs(self.ids) do
+        if self:reconcileRequest(id, paused, now) then
+            changed = true
+        end
     end
 
-    if now < self.nextRequest
-        or not canSubmit() then
-
-        rt.status = "ready"
-        return
-    end
-
-    self:request(rule, rt)
+    return changed
 end
 
 -- Round-robin scheduler
@@ -464,11 +584,7 @@ local function snapshotChanged(before, after)
     return false
 end
 
-function Scheduler:step(paused, canSubmit)
-    if self:refreshME() then
-        return true
-    end
-
+function Scheduler:stepRules()
     local count = #self.ids
 
     for _ = 1, count do
@@ -478,7 +594,6 @@ function Scheduler:step(paused, canSubmit)
 
         local rule = self.state.rules[id]
         local rt = self.runtime[id]
-
         local group =
             self.state.groups[rule.groupId]
 
@@ -487,7 +602,11 @@ function Scheduler:step(paused, canSubmit)
         if rt.job and now >= rt.nextPoll then
             local before = self:snapshot(id)
 
+            local e, w, c = profiler.begin()
+
             self:pollJob(rt)
+
+            profiler.finish("AR.Poll", e, w, c)
 
             return snapshotChanged(
                 before, self:snapshot(id)
@@ -495,43 +614,66 @@ function Scheduler:step(paused, canSubmit)
         end
 
         if self.me
-            and not rt.bindAttempted
-            and now >= self.nextBind then
+            and rule.enabled
+            and group.enabled then
 
-            self:bind(rt)
+            if not rt.bindAttempted
+                and now >= self.nextBind then
 
-            self.nextBind = computer.uptime()
-                + self.config.bindInterval
+                local e, w, c = profiler.begin()
 
-            return true
-        end
+                self:bind(rt)
 
-        if not rule.enabled or not group.enabled then
-            if rt.status ~= "disabled" then
-                rt.status = "disabled"
+                profiler.finish("AR.Bind", e, w, c)
+
+                self.nextBind = computer.uptime()
+                    + self.config.bindInterval
+
                 return true
             end
 
-        elseif not self.me then
-            if rt.status ~= "no_interface" then
-                rt.status = "no_interface"
-                return true
+            if rule.condition.kind ~= "always"
+                and now >= rt.nextCheck then
+
+                local before = self:snapshot(id)
+
+                local e, w, c = profiler.begin()
+
+                self:check(rule, rt)
+
+                profiler.finish("AR.Check", e, w, c)
+
+                return snapshotChanged(
+                    before, self:snapshot(id)
+                )
             end
-
-        elseif now >= rt.nextCheck then
-            local before = self:snapshot(id)
-
-            self:check(
-                rule, rt, paused, canSubmit
-            )
-
-            return snapshotChanged(
-                before, self:snapshot(id)
-            )
         end
     end
 
     return false
+end
+
+function Scheduler:step(paused, canSubmit)
+    if self:refreshME() then
+        return true
+    end
+
+    local rulesChanged =
+        self:stepRules()
+
+    local e, w, c = profiler.begin()
+
+    local queueChanged =
+        self:reconcileRequests(paused)
+
+    profiler.finish("AR.Reconcile", e, w, c)
+
+    local dispatchChanged =
+        self:dispatch(paused, canSubmit)
+
+    return rulesChanged
+        or queueChanged
+        or dispatchChanged
 end
 
 -- Public runtime snapshot

@@ -249,6 +249,8 @@ end
 
 local function run()
     while not stopping or #queue > 0 do
+        local le, lw, lc = profiler.begin()
+
         if #queue > 0 then
             local e, w, c = profiler.begin()
 
@@ -283,6 +285,7 @@ local function run()
         os.sleep(schedulerConfig.loopInterval)
 
         profiler.finish("AR.Sleep", e, w, c)
+        profiler.finish("AR.Loop", le, lw, lc)
     end
 end
 

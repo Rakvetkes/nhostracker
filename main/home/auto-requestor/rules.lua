@@ -149,12 +149,16 @@ function Rules.validate(r)
         'Invalid rule order'
     )
 
-    assert(
-        type(checkInterval) == 'number'
-        and checkInterval > 0
-        and checkInterval < math.huge,
-        'Invalid check interval'
-    )
+    if c.kind == 'always' then
+        checkInterval = 10
+    else
+        assert(
+            type(checkInterval) == 'number'
+            and checkInterval > 0
+            and checkInterval < math.huge,
+            'Invalid check interval'
+        )
+    end
 
     local result = {
         enabled = r.enabled ~= false,
