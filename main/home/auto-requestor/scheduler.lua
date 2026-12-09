@@ -231,17 +231,23 @@ function Scheduler:rebind(id)
         "Rule not found"
     )
 
-    self:dequeueRequest(id)
-    self:release(rt)
+    local key = rt.key
+
+    for otherId, other in pairs(self.runtime) do
+        if other.key == key then
+            self:dequeueRequest(otherId)
+            self:release(other)
+
+            other.bindAttempted = false
+            other.bindError = nil
+            other.nextCheck = 0
+            other.status = "unbound"
+        end
+    end
 
     if self.pool then
         self.pool:discardPending(rt.target)
     end
-
-    rt.bindAttempted = false
-    rt.bindError = nil
-    rt.nextCheck = 0
-    rt.status = "unbound"
 end
 
 -- Craftable binding
@@ -587,9 +593,9 @@ function Scheduler:check(rule, rt)
 
     rt.lastCheck = computer.uptime()
 
-    rt.checkDelay = math.max(
-        0, rt.lastCheck - rt.nextCheck
-    )
+    rt.checkDelay = rt.nextCheck > 0
+        and math.max(0, rt.lastCheck - rt.nextCheck)
+        or 0
 
     rt.nextCheck = rt.lastCheck
         + rule.checkInterval
@@ -742,6 +748,7 @@ local ignoredFields = {
     lastCheck = true,
     nextCheck = true,
     checkDelay = true,
+    pollStage = true,
 }
 
 local function snapshotChanged(before, after)
