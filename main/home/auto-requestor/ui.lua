@@ -427,6 +427,8 @@ local function renderRow(c, row, x, y, width, active, ctx)
     local colour = fg
 
     if status == "crafting"
+        or status == "computing"
+        or status == "binding"
         or status == "ready" then
 
         colour = S.get(ctx, "accent")

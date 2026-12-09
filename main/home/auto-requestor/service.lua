@@ -190,6 +190,11 @@ local function apply(cmd)
             candidate.rules[id] = cmd.rule
 
         elseif action == 'remove' then
+            assert(
+                not scheduler:snapshot(id).active,
+                "Rule has an active job"
+            )
+
             candidate.rules[id] = nil
 
         elseif action == 'enable' then
@@ -282,7 +287,7 @@ local function run()
 
         e, w, c = profiler.begin()
 
-        os.sleep(schedulerConfig.loopInterval)
+        os.sleep(0)
 
         profiler.finish("AR.Sleep", e, w, c)
         profiler.finish("AR.Loop", le, lw, lc)

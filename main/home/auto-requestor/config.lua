@@ -10,9 +10,7 @@ return {
 
         meAddress = nil,
 
-        requestInterval = 0.5,
-        bindInterval = 0.1,
-        jobPollInterval = 2,
-        loopInterval = 0.1,
+        operationInterval = 0.05,
+        requestInterval = 1,
     },
 }

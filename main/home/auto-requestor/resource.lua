@@ -1,3 +1,4 @@
+
 local Resource = {}
 
 local function escapeNBT(value)
@@ -5,8 +6,6 @@ local function escapeNBT(value)
         :gsub("\\", "\\\\")
         :gsub('"', '\\"')
 end
-
--- Convert a resource into an AE item descriptor.
 
 function Resource.toItem(resource)
     if resource.kind == "item" then
@@ -20,14 +19,11 @@ function Resource.toItem(resource)
         kind = "item",
         name = "ae2fc:fluid_drop",
         damage = 0,
-
         nbt = '{Fluid:"'
             .. escapeNBT(resource.name)
             .. '"}',
     }
 end
-
--- Generate a stable cache key.
 
 function Resource.key(resource)
     local item = Resource.toItem(resource)
@@ -37,11 +33,8 @@ function Resource.key(resource)
         .. ":" .. (item.nbt or "")
 end
 
--- Exact point query.
-
 function Resource.lookup(me, resource)
     local item = Resource.toItem(resource)
-
     local stack, err
 
     if item.nbt ~= nil then
@@ -64,8 +57,6 @@ function Resource.lookup(me, resource)
     return stack
 end
 
--- Resolve the actual display name.
-
 function Resource.label(resource, stack)
     if not stack then return nil end
 
@@ -87,8 +78,6 @@ function Resource.label(resource, stack)
     return nil
 end
 
--- Return stock and display name.
-
 function Resource.stock(me, resource)
     local stack = Resource.lookup(me, resource)
 
@@ -103,9 +92,7 @@ function Resource.stock(me, resource)
         Resource.label(resource, stack)
 end
 
--- Compare exact item identities.
-
-local function matches(a, b)
+function Resource.matches(a, b)
     if a.name ~= b.name
         or a.damage ~= b.damage then
         return false
@@ -125,42 +112,6 @@ local function matches(a, b)
     end
 
     return false
-end
-
--- Resolve an exact crafting target.
-
-function Resource.findCraftable(me, resource)
-    local stack = Resource.lookup(me, resource)
-
-    if not stack then
-        return nil, "Resource not found"
-    end
-
-    if not stack.isCraftable then
-        return nil, "Resource is not craftable"
-    end
-
-    if stack.hasTag
-        and type(stack.tag) ~= "string" then
-
-        return nil, "Exact NBT unavailable"
-    end
-
-    local candidates = me.getCraftables({
-        name = stack.name,
-        damage = stack.damage,
-        label = stack.label,
-    })
-
-    for _, craftable in ipairs(candidates) do
-        local output = craftable.getItemStack()
-
-        if output and matches(stack, output) then
-            return craftable
-        end
-    end
-
-    return nil, "No exact craftable match"
 end
 
 return Resource

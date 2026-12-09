@@ -10,6 +10,18 @@ local Scheduler = {}
 Scheduler.__index = Scheduler
 
 function Scheduler.new(config)
+    assert(
+        type(config.operationInterval) == "number"
+            and config.operationInterval >= 0,
+        "Invalid operationInterval"
+    )
+
+    assert(
+        type(config.requestInterval) == "number"
+            and config.requestInterval >= 0,
+        "Invalid requestInterval"
+    )
+
     return setmetatable({
         config = config,
 
@@ -23,7 +35,7 @@ function Scheduler.new(config)
         ids = {},
         cursor = 1,
 
-        nextBind = 0,
+        nextOperation = 0,
         nextRequest = 0,
 
         requestQueue = {},
@@ -66,6 +78,10 @@ function Scheduler:refreshME()
         rt.craftable = nil
         rt.bindAttempted = false
         rt.bindError = nil
+
+        rt.stock = nil
+        rt.conditionMet = nil
+        rt.queryError = nil
         rt.nextCheck = 0
 
         rt.status = me
@@ -84,6 +100,24 @@ function Scheduler:release(rt)
     end
 
     rt.craftable = nil
+end
+
+function Scheduler:cleanupPending()
+    if not self.pool then return end
+
+    local needed = {}
+
+    for _, rt in pairs(self.runtime) do
+        if not rt.bindAttempted then
+            needed[rt.key] = true
+        end
+    end
+
+    for key in pairs(self.pool.pending) do
+        if not needed[key] then
+            self.pool.pending[key] = nil
+        end
+    end
 end
 
 function Scheduler:sync(state, changedId)
@@ -113,7 +147,8 @@ function Scheduler:sync(state, changedId)
 
                 nextCheck = 0,
                 nextRequest = 0,
-                nextPoll = 0,
+
+                operationCursor = 1,
 
                 requestCount = 0,
                 failureCount = 0,
@@ -133,6 +168,8 @@ function Scheduler:sync(state, changedId)
             rt.bindAttempted = false
             rt.bindError = nil
             rt.targetLabel = nil
+
+            self:dequeueRequest(id)
             rt.status = "unbound"
         end
 
@@ -184,6 +221,8 @@ function Scheduler:sync(state, changedId)
     if self.cursor > #self.ids then
         self.cursor = 1
     end
+
+    self:cleanupPending()
 end
 
 function Scheduler:rebind(id)
@@ -192,9 +231,12 @@ function Scheduler:rebind(id)
         "Rule not found"
     )
 
-    self:dequeueRequest(id) -- 新增
-
+    self:dequeueRequest(id)
     self:release(rt)
+
+    if self.pool then
+        self.pool:discardPending(rt.target)
+    end
 
     rt.bindAttempted = false
     rt.bindError = nil
@@ -204,95 +246,44 @@ end
 
 -- Craftable binding
 
-function Scheduler:bind(rt)
+function Scheduler:stepBind(rt)
+    local finished, craftable, err, label =
+        self.pool:stepAcquire(rt.target)
+
+    if not finished then
+        rt.status = "binding"
+        return
+    end
+
     rt.bindAttempted = true
-
-    local craftable, err =
-        self.pool:acquire(rt.target)
-
     rt.craftable = craftable
     rt.bindError = err
 
     if not craftable then
-        rt.status = "unbound"
+        rt.status = "bind_error"
         return
     end
 
-    local ok, stack = pcall(function()
-        return craftable.getItemStack()
-    end)
-
-    rt.targetLabel = Resource.label(
-        rt.target,
-        ok and stack or nil
-    ) or rt.targetLabel
-
+    rt.targetLabel = label or rt.targetLabel
     rt.status = "ready"
 end
 
 -- Job monitoring
 
-function Scheduler:pollJob(rt)
-    local job = rt.job
-
-    rt.nextPoll = computer.uptime()
-        + self.config.jobPollInterval
-
-    local ok, result, reason = pcall(function()
-        if job.isComputing() then
-            return "active"
-        end
-
-        local cancelled, err = job.isCanceled()
-
-        if cancelled then
-            if err == "no link" then
-                return "unknown", "Crafting link lost"
-            end
-
-            return err and "failed"
-                or "cancelled", err
-        end
-
-        if job.isDone() then
-            return "completed"
-        end
-
-        return "active"
-    end)
-
-    if not ok then
-        rt.jobError = tostring(result)
-
-        -- Keep the job reference.
-        -- Never assume an API error means
-        -- the crafting job has ended.
-
-        rt.status = "job_error"
-        return true
-    end
-
-    if result == "unknown" then
-        rt.jobError = reason
-        rt.status = "job_error"
-        return true
-    end
-
-    local recovered = rt.jobError ~= nil
-    rt.jobError = nil
-
-    if result == "active" then
-        return recovered
-    end
-
+function Scheduler:finishJob(rt, result, reason)
     rt.job = nil
     rt.jobTargetLabel = nil
+    rt.jobPhase = nil
+    rt.pollStage = nil
+    rt.jobError = nil
+
     rt.lastResult = result
     rt.lastFinished = computer.uptime()
     rt.requestError = nil
 
     if result == "failed" then
         rt.failureCount = rt.failureCount + 1
+
         rt.requestError = reason
             or "Crafting request failed"
 
@@ -307,11 +298,113 @@ function Scheduler:pollJob(rt)
 
     rt.nextCheck = 0
     rt.status = result
-
-    return true
 end
 
--- Crafting request
+function Scheduler:pollError(rt, reason)
+    -- Preserve the job reference.
+    -- A failed API call does not prove that
+    -- the crafting task has ended.
+
+    rt.jobError = tostring(reason)
+    rt.status = "job_error"
+    rt.pollStage = "computing"
+end
+
+function Scheduler:stepPoll(rt)
+    local job = rt.job
+    local stage = rt.pollStage or "computing"
+
+    if stage == "computing" then
+        local ok, computing = pcall(function()
+            return job.isComputing()
+        end)
+
+        if not ok then
+            self:pollError(rt, computing)
+            return
+        end
+
+        if computing then
+            rt.jobError = nil
+            rt.jobPhase = "computing"
+            rt.pollStage = "computing"
+        else
+            rt.pollStage = "cancelled"
+        end
+
+    elseif stage == "cancelled" then
+        local ok, cancelled, reason =
+            pcall(function()
+                return job.isCanceled()
+            end)
+
+        if not ok then
+            self:pollError(rt, cancelled)
+            return
+        end
+
+        if cancelled then
+            if reason == "no link" then
+                self:pollError(
+                    rt, "Crafting link lost"
+                )
+            else
+                self:finishJob(
+                    rt,
+                    reason and "failed" or "cancelled",
+                    reason
+                )
+            end
+
+            return
+        end
+
+        rt.pollStage = "done"
+
+    elseif stage == "done" then
+        local ok, done, reason =
+            pcall(function()
+                return job.isDone()
+            end)
+
+        if not ok then
+            self:pollError(rt, done)
+            return
+        end
+
+        if reason == "computing" then
+            rt.jobPhase = "computing"
+            rt.pollStage = "computing"
+            return
+        end
+
+        if reason == "no link" then
+            self:pollError(
+                rt, "Crafting link lost"
+            )
+            return
+        end
+
+        if done then
+            self:finishJob(rt, "completed")
+            return
+        end
+
+        rt.jobError = nil
+        rt.jobPhase = "crafting"
+
+        -- Once computing has finished,
+        -- subsequent polls only need to
+        -- check cancellation and completion.
+
+        rt.pollStage = "cancelled"
+
+    else
+        error("Invalid poll stage")
+    end
+end
+
+-- Request queue
 
 function Scheduler:enqueueRequest(id)
     if self.queued[id] then
@@ -320,6 +413,12 @@ function Scheduler:enqueueRequest(id)
 
     self.queued[id] = true
     self.requestQueue[#self.requestQueue + 1] = id
+
+    local rt = self.runtime[id]
+
+    if rt then
+        rt.queuedSince = computer.uptime()
+    end
 end
 
 function Scheduler:dequeueRequest(id)
@@ -328,6 +427,13 @@ function Scheduler:dequeueRequest(id)
     end
 
     self.queued[id] = nil
+
+    local rt = self.runtime[id]
+
+    if rt then
+        rt.queuedSince = nil
+        rt.waitReason = nil
+    end
 
     for i, queuedId in ipairs(self.requestQueue) do
         if queuedId == id then
@@ -340,6 +446,43 @@ end
 function Scheduler:clearRequests()
     self.requestQueue = {}
     self.queued = {}
+
+    for _, rt in pairs(self.runtime) do
+        rt.queuedSince = nil
+        rt.waitReason = nil
+    end
+end
+
+-- Request selection
+
+function Scheduler:canDispatch(id, now)
+    local rule = self.state.rules[id]
+    local rt = self.runtime[id]
+
+    if not rule or not rt then
+        return false
+    end
+
+    local group = self.state.groups[rule.groupId]
+
+    if not rule.enabled
+        or not group.enabled
+        or not rt.craftable
+        or rt.job
+        or rt.queryError
+        or not rt.conditionMet
+        or now < rt.nextRequest then
+
+        return false
+    end
+
+    if rule.condition.kind ~= "always"
+        and now >= rt.nextCheck then
+
+        return false
+    end
+
+    return true
 end
 
 function Scheduler:dispatch(paused, canSubmit)
@@ -355,26 +498,23 @@ function Scheduler:dispatch(paused, canSubmit)
         return false
     end
 
-    local id = self.requestQueue[1]
+    local selected
 
-    if not id then
+    for _, id in ipairs(self.requestQueue) do
+        if self:canDispatch(id, now) then
+            selected = id
+            break
+        end
+    end
+
+    if not selected then
         return false
     end
 
-    local rule = self.state.rules[id]
-    local rt = self.runtime[id]
+    local rule = self.state.rules[selected]
+    local rt = self.runtime[selected]
 
-    -- Queue entries have already been reconciled.
-
-    if rule.condition.kind ~= "always"
-        and now >= rt.nextCheck then
-
-        -- Wait for the round-robin checker
-        -- to refresh the condition.
-        return false
-    end
-
-    self:dequeueRequest(id)
+    self:dequeueRequest(selected)
 
     local e, w, c = profiler.begin()
 
@@ -389,12 +529,13 @@ function Scheduler:request(rule, rt)
     local now = computer.uptime()
 
     rt.lastRequest = now
-    rt.nextRequest = now + rule.cooldown
-
-    self.nextRequest = now
-        + self.config.requestInterval
 
     if self.config.dryRun then
+        rt.nextRequest = now + rule.cooldown
+
+        self.nextRequest = now
+            + self.config.requestInterval
+
         rt.simulatedCount =
             rt.simulatedCount + 1
 
@@ -423,19 +564,23 @@ function Scheduler:request(rule, rt)
                 or job
         )
 
+        rt.lastResult = "failed"
+        rt.lastFinished = finished
         rt.status = "failed"
         return
     end
 
     rt.job = job
     rt.jobTargetLabel = rt.targetLabel
-    rt.nextPoll = 0
+    rt.jobPhase = "computing"
+    rt.pollStage = "computing"
 
+    rt.jobError = nil
     rt.requestError = nil
-    rt.status = "crafting"
+    rt.status = "computing"
 end
 
--- Condition evaluation
+-- Inventory checking
 
 function Scheduler:check(rule, rt)
     local condition = rule.condition
@@ -475,12 +620,16 @@ function Scheduler:check(rule, rt)
     end
 end
 
+-- Reconciliation
+-- Pure Lua: no component calls.
+
 function Scheduler:reconcileRequest(id, paused, now)
     local rule = self.state.rules[id]
     local rt = self.runtime[id]
     local group = self.state.groups[rule.groupId]
 
     local oldStatus = rt.status
+    local oldReason = rt.waitReason
     local wasQueued = self.queued[id] == true
 
     if rule.condition.kind == "always" then
@@ -490,20 +639,32 @@ function Scheduler:reconcileRequest(id, paused, now)
     end
 
     local status
+    local waitReason
 
     if not rule.enabled or not group.enabled then
         status = "disabled"
 
-    elseif not self.me then
-        status = "no_interface"
-
     elseif rt.job then
         status = rt.jobError
             and "job_error"
-            or "crafting"
+            or rt.jobPhase
+            or "computing"
+
+    elseif not self.me then
+        status = "no_interface"
 
     elseif not rt.craftable then
-        status = "unbound"
+        if rt.bindError then
+            status = "bind_error"
+
+        elseif self.pool
+            and self.pool:progress(rt.target) then
+
+            status = "binding"
+
+        else
+            status = "unbound"
+        end
 
     elseif rt.queryError then
         status = "query_error"
@@ -528,8 +689,23 @@ function Scheduler:reconcileRequest(id, paused, now)
             status = paused
                 and "paused"
                 or "queued"
+
+            if paused then
+                waitReason = "paused"
+
+            elseif not fresh then
+                waitReason = "stale_condition"
+
+            elseif now < self.nextRequest then
+                waitReason = "request_interval"
+
+            else
+                waitReason = "queue_wait"
+            end
+
         else
             status = "ready"
+            waitReason = "stale_condition"
         end
     end
 
@@ -540,8 +716,10 @@ function Scheduler:reconcileRequest(id, paused, now)
     end
 
     rt.status = status
+    rt.waitReason = waitReason
 
-    return oldStatus ~= rt.status
+    return oldStatus ~= status
+        or oldReason ~= waitReason
         or wasQueued ~= (self.queued[id] == true)
 end
 
@@ -558,7 +736,7 @@ function Scheduler:reconcileRequests(paused)
     return changed
 end
 
--- Round-robin scheduler
+-- Runtime snapshot comparison
 
 local ignoredFields = {
     lastCheck = true,
@@ -584,99 +762,167 @@ local function snapshotChanged(before, after)
     return false
 end
 
+-- Ordinary operation scheduling
+--
+-- Round-robin between rules.
+-- Round-robin between operation types
+-- within each rule.
+
+local operations = {
+    "bind",
+    "check",
+    "poll",
+}
+
+function Scheduler:stepRule(id)
+    local rule = self.state.rules[id]
+    local rt = self.runtime[id]
+    local group = self.state.groups[rule.groupId]
+
+    local enabled =
+        self.me
+        and rule.enabled
+        and group.enabled
+
+    local now = computer.uptime()
+
+    for _ = 1, #operations do
+        local index = rt.operationCursor
+        local operation = operations[index]
+
+        rt.operationCursor =
+            index % #operations + 1
+
+        local eligible =
+            (operation == "bind"
+                and enabled
+                and not rt.bindAttempted)
+
+            or (operation == "check"
+                and enabled
+                and rule.condition.kind ~= "always"
+                and now >= rt.nextCheck)
+
+            or (operation == "poll"
+                and rt.job ~= nil)
+
+        if eligible then
+            local before = self:snapshot(id)
+            local e, w, c = profiler.begin()
+
+            if operation == "bind" then
+                self:stepBind(rt)
+                profiler.finish(
+                    "AR.Bind", e, w, c
+                )
+
+            elseif operation == "check" then
+                self:check(rule, rt)
+                profiler.finish(
+                    "AR.Check", e, w, c
+                )
+
+            elseif operation == "poll" then
+                self:stepPoll(rt)
+                profiler.finish(
+                    "AR.Poll", e, w, c
+                )
+            end
+
+            return true, snapshotChanged(
+                before, self:snapshot(id)
+            )
+        end
+    end
+
+    return false, false
+end
+
 function Scheduler:stepRules()
     local count = #self.ids
 
     for _ = 1, count do
         local id = self.ids[self.cursor]
 
-        self.cursor = self.cursor % count + 1
+        self.cursor =
+            self.cursor % count + 1
 
-        local rule = self.state.rules[id]
-        local rt = self.runtime[id]
-        local group =
-            self.state.groups[rule.groupId]
+        local executed, changed =
+            self:stepRule(id)
 
-        local now = computer.uptime()
-
-        if rt.job and now >= rt.nextPoll then
-            local before = self:snapshot(id)
-
-            local e, w, c = profiler.begin()
-
-            self:pollJob(rt)
-
-            profiler.finish("AR.Poll", e, w, c)
-
-            return snapshotChanged(
-                before, self:snapshot(id)
-            )
-        end
-
-        if self.me
-            and rule.enabled
-            and group.enabled then
-
-            if not rt.bindAttempted
-                and now >= self.nextBind then
-
-                local e, w, c = profiler.begin()
-
-                self:bind(rt)
-
-                profiler.finish("AR.Bind", e, w, c)
-
-                self.nextBind = computer.uptime()
-                    + self.config.bindInterval
-
-                return true
-            end
-
-            if rule.condition.kind ~= "always"
-                and now >= rt.nextCheck then
-
-                local before = self:snapshot(id)
-
-                local e, w, c = profiler.begin()
-
-                self:check(rule, rt)
-
-                profiler.finish("AR.Check", e, w, c)
-
-                return snapshotChanged(
-                    before, self:snapshot(id)
-                )
-            end
+        if executed then
+            return true, changed
         end
     end
 
-    return false
+    return false, false
 end
 
-function Scheduler:step(paused, canSubmit)
-    if self:refreshME() then
-        return true
-    end
+-- Main scheduler step
+--
+-- At most one scheduled synchronous
+-- component call per step.
+--
+-- Dispatch takes precedence over
+-- ordinary operations.
 
-    local rulesChanged =
-        self:stepRules()
+function Scheduler:step(paused, canSubmit)
+    local changed = self:refreshME()
 
     local e, w, c = profiler.begin()
 
-    local queueChanged =
-        self:reconcileRequests(paused)
+    if self:reconcileRequests(paused) then
+        changed = true
+    end
 
-    profiler.finish("AR.Reconcile", e, w, c)
+    profiler.finish(
+        "AR.Reconcile", e, w, c
+    )
 
-    local dispatchChanged =
-        self:dispatch(paused, canSubmit)
+    local now = computer.uptime()
 
-    return rulesChanged
-        or queueChanged
-        or dispatchChanged
+    if now < self.nextOperation then
+        return changed
+    end
+
+    local executed = false
+
+    if self:dispatch(paused, canSubmit) then
+        executed = true
+        changed = true
+    else
+        local ran, updated = self:stepRules()
+
+        executed = ran
+        changed = updated or changed
+    end
+
+    if executed then
+        -- Interval measured from the start
+        -- of this scheduling opportunity.
+        --
+        -- A synchronous call that already
+        -- consumed one tick does not require
+        -- an additional full interval.
+
+        self.nextOperation =
+            now + self.config.operationInterval
+
+        local re, rw, rc = profiler.begin()
+
+        if self:reconcileRequests(paused) then
+            changed = true
+        end
+
+        profiler.finish(
+            "AR.Reconcile", re, rw, rc
+        )
+    end
+
+    return changed
 end
 
--- Public runtime snapshot
+-- Read-only runtime snapshot
 -- No userdata references are exported.
 
 function Scheduler:snapshot(id)
@@ -684,6 +930,12 @@ function Scheduler:snapshot(id)
 
     if not rt then
         return {status = "unbound"}
+    end
+
+    local binding
+
+    if self.pool and not rt.bindAttempted then
+        binding = self.pool:progress(rt.target)
     end
 
     return {
@@ -713,7 +965,23 @@ function Scheduler:snapshot(id)
         completedCount = rt.completedCount,
         simulatedCount = rt.simulatedCount,
 
+        bindStage = binding
+            and binding.stage or nil,
+
+        bindIndex = binding
+            and binding.index or nil,
+
+        bindCount = binding
+            and binding.count or nil,
+
+        jobPhase = rt.jobPhase,
+        pollStage = rt.pollStage,
+
+        queuedSince = rt.queuedSince,
+        waitReason = rt.waitReason,
+
         checkDelay = rt.checkDelay,
+
         lastError = rt.jobError
             or rt.bindError
             or rt.queryError
