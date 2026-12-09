@@ -141,6 +141,10 @@ function Scheduler:sync(state, changedId)
             rt = {
                 target = rule.target,
                 key = key,
+                groupId = rule.groupId,
+
+                reserved = false,
+                skipReserve = false,
 
                 status = "unbound",
                 bindAttempted = false,
@@ -161,6 +165,11 @@ function Scheduler:sync(state, changedId)
 
         elseif rt.key ~= key then
             self:release(rt)
+            rt.reserved = false
+
+            if rt.job then
+                rt.skipReserve = true
+            end
 
             rt.target = rule.target
             rt.key = key
@@ -171,6 +180,13 @@ function Scheduler:sync(state, changedId)
 
             self:dequeueRequest(id)
             rt.status = "unbound"
+        end
+
+        if rt.groupId ~= rule.groupId then
+            rt.groupId = rule.groupId
+            rt.reserved = false
+
+            self:dequeueRequest(id)
         end
 
         local condition = rule.condition
@@ -277,6 +293,12 @@ end
 -- Job monitoring
 
 function Scheduler:finishJob(rt, result, reason)
+    rt.reserved = not rt.skipReserve
+        and (result == "completed"
+            or result == "cancelled")
+
+    rt.skipReserve = false
+
     rt.job = nil
     rt.jobTargetLabel = nil
     rt.jobPhase = nil
@@ -461,12 +483,28 @@ end
 
 -- Request selection
 
-function Scheduler:canDispatch(id, now)
+function Scheduler:countOccupied()
+    local occupied = {}
+
+    for id, rt in pairs(self.runtime) do
+        if rt.job or rt.reserved then
+            local rule = self.state.rules[id]
+            local gid = rule.groupId
+
+            occupied[gid] =
+                (occupied[gid] or 0) + 1
+        end
+    end
+
+    return occupied
+end
+
+function Scheduler:canDispatch(id, now, occupied)
     local rule = self.state.rules[id]
     local rt = self.runtime[id]
 
     if not rule or not rt then
-        return false
+        return false, false
     end
 
     local group = self.state.groups[rule.groupId]
@@ -479,42 +517,77 @@ function Scheduler:canDispatch(id, now)
         or not rt.conditionMet
         or now < rt.nextRequest then
 
-        return false
+        return false, false
     end
 
     if rule.condition.kind ~= "always"
         and now >= rt.nextCheck then
 
-        return false
+        return false, false
     end
 
-    return true
+    -- Group capacity check.
+
+    local gid = rule.groupId
+    local limit = group.maxActive or 0
+    local count = occupied[gid] or 0
+
+    if rt.reserved then
+        count = count - 1
+    end
+
+    if limit > 0 and count >= limit then
+        -- A reserved rule can only fail this
+        -- check when its group is over capacity.
+
+        if rt.reserved then
+            rt.reserved = false
+            occupied[gid] = count
+
+            return false, true
+        end
+
+        return false, false
+    end
+
+    return true, false
 end
 
 function Scheduler:dispatch(paused, canSubmit)
     if paused or not self.me then
-        return false
+        return false, false
     end
 
     local now = computer.uptime()
 
     if now < self.nextRequest
-        or not canSubmit() then
+        or not canSubmit()
+        or #self.requestQueue == 0 then
 
-        return false
+        return false, false
     end
 
+    local occupied = self:countOccupied()
+
     local selected
+    local changed = false
 
     for _, id in ipairs(self.requestQueue) do
-        if self:canDispatch(id, now) then
+        local eligible, updated =
+            self:canDispatch(id, now, occupied)
+
+        if updated then
+            changed = true
+        end
+
+        if eligible then
             selected = id
             break
         end
     end
 
     if not selected then
-        return false
+        return false, changed
     end
 
     local rule = self.state.rules[selected]
@@ -528,7 +601,7 @@ function Scheduler:dispatch(paused, canSubmit)
 
     profiler.finish("AR.Request", e, w, c)
 
-    return true
+    return true, true
 end
 
 function Scheduler:request(rule, rt)
@@ -563,6 +636,9 @@ function Scheduler:request(rule, rt)
         + self.config.requestInterval
 
     if not ok or not job then
+        rt.reserved = false
+        rt.skipReserve = false
+
         rt.failureCount = rt.failureCount + 1
 
         rt.requestError = tostring(
@@ -577,6 +653,7 @@ function Scheduler:request(rule, rt)
     end
 
     rt.job = job
+    rt.skipReserve = false
     rt.jobTargetLabel = rt.targetLabel
     rt.jobPhase = "computing"
     rt.pollStage = "computing"
@@ -629,7 +706,35 @@ end
 -- Reconciliation
 -- Pure Lua: no component calls.
 
-function Scheduler:reconcileRequest(id, paused, now)
+function Scheduler:reconcileReservation(id)
+    local rule = self.state.rules[id]
+    local rt = self.runtime[id]
+    local group = self.state.groups[rule.groupId]
+
+    if not rt.reserved then
+        return false
+    end
+
+    if not rule.enabled
+        or not group.enabled
+        or not group.sticky
+        or (group.maxActive or 0) == 0
+        or (
+            rule.condition.kind ~= "always"
+            and rt.conditionMet == false
+            and not rt.queryError
+            and computer.uptime() < rt.nextCheck
+        )
+        or rt.bindError then
+
+        rt.reserved = false
+        return true
+    end
+
+    return false
+end
+
+function Scheduler:reconcileRequest(id, paused, now, occupied)
     local rule = self.state.rules[id]
     local rt = self.runtime[id]
     local group = self.state.groups[rule.groupId]
@@ -702,6 +807,14 @@ function Scheduler:reconcileRequest(id, paused, now)
             elseif not fresh then
                 waitReason = "stale_condition"
 
+            elseif (group.maxActive or 0) > 0
+                and (
+                    (occupied[rule.groupId] or 0)
+                    - (rt.reserved and 1 or 0)
+                ) >= group.maxActive then
+
+                waitReason = "group_limit"
+
             elseif now < self.nextRequest then
                 waitReason = "request_interval"
 
@@ -732,9 +845,34 @@ end
 function Scheduler:reconcileRequests(paused)
     local changed = false
     local now = computer.uptime()
+    local occupied = {}
+
+    -- Clean reservations and collect occupancy
+    -- before evaluating request wait reasons.
 
     for _, id in ipairs(self.ids) do
-        if self:reconcileRequest(id, paused, now) then
+        if self:reconcileReservation(id) then
+            changed = true
+        end
+
+        local rt = self.runtime[id]
+
+        if rt.job or rt.reserved then
+            local gid =
+                self.state.rules[id].groupId
+
+            occupied[gid] =
+                (occupied[gid] or 0) + 1
+        end
+    end
+
+    -- Reconcile queue membership and status.
+
+    for _, id in ipairs(self.ids) do
+        if self:reconcileRequest(
+            id, paused, now, occupied
+        ) then
+
             changed = true
         end
     end
@@ -894,9 +1032,15 @@ function Scheduler:step(paused, canSubmit)
 
     local executed = false
 
-    if self:dispatch(paused, canSubmit) then
-        executed = true
+    local dispatched, dispatchChanged =
+        self:dispatch(paused, canSubmit)
+
+    if dispatchChanged then
         changed = true
+    end
+
+    if dispatched then
+        executed = true
     else
         local ran, updated = self:stepRules()
 
@@ -905,16 +1049,11 @@ function Scheduler:step(paused, canSubmit)
     end
 
     if executed then
-        -- Interval measured from the start
-        -- of this scheduling opportunity.
-        --
-        -- A synchronous call that already
-        -- consumed one tick does not require
-        -- an additional full interval.
-
         self.nextOperation =
             now + self.config.operationInterval
+    end
 
+    if executed or dispatchChanged then
         local re, rw, rc = profiler.begin()
 
         if self:reconcileRequests(paused) then
@@ -949,6 +1088,9 @@ function Scheduler:snapshot(id)
         status = rt.status,
         bound = rt.craftable ~= nil,
         active = rt.job ~= nil,
+        reserved = rt.reserved == true,
+        occupied = rt.job ~= nil
+            or rt.reserved == true,
 
         stock = rt.stock,
         conditionMet = rt.conditionMet,

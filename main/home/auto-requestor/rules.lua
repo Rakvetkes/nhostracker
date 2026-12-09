@@ -81,10 +81,25 @@ function Rules.validateGroup(g)
         'Invalid group order'
     )
 
+    assert(
+        g.maxActive == nil
+        or integer(g.maxActive, 0),
+        'Invalid maxActive'
+    )
+
+    assert(
+        g.sticky == nil
+        or type(g.sticky) == 'boolean',
+        'Invalid sticky flag'
+    )
+
     return {
         name = g.name:match('^%s*(.-)%s*$'),
         enabled = g.enabled ~= false,
         order = g.order or 0,
+
+        maxActive = g.maxActive or 0,
+        sticky = g.sticky == true,
     }
 end
 
@@ -100,6 +115,9 @@ function Rules.newState()
                 name = 'Default',
                 enabled = true,
                 order = 0,
+
+                maxActive = 0,
+                sticky = false,
             },
         },
 

@@ -321,11 +321,36 @@ local function buildRows(snapshot)
         if entry.id ~= 1 then
             local members = buckets[entry.id] or {}
 
+            local occupied = 0
+            local reserved = 0
+            local active = 0
+
+            for _, member in ipairs(members) do
+                local rt = member.runtime
+
+                if rt.occupied then
+                    occupied = occupied + 1
+                end
+
+                if rt.active then
+                    active = active + 1
+                end
+
+                if rt.reserved and not rt.active then
+                    reserved = reserved + 1
+                end
+            end
+
             rows[#rows + 1] = {
                 key = "g" .. entry.id,
                 kind = "group",
                 entry = entry,
                 count = #members,
+
+                occupied = occupied,
+                active = active,
+                reserved = reserved,
+
                 collapsed = closed[entry.id] == true,
             }
 
@@ -388,14 +413,31 @@ local function renderRow(c, row, x, y, width, active, ctx)
 
     if row.kind == "group" then
         local group = row.entry.group
+        local limit = group.maxActive or 0
+
+        local capacity =
+            tostring(row.occupied or 0)
+            .. "/"
+            .. (limit > 0
+                and tostring(limit) or "-")
 
         local text =
             (row.collapsed and "[+] " or "[-] ")
             .. group.name
             .. " (" .. row.count .. ")"
+            .. " [" .. capacity .. "]"
+            .. (group.sticky and " [Sticky]" or "")
             .. (group.enabled and "" or " [Disabled]")
 
-        c:text(x, y, text, S.get(ctx, "accent"), bg)
+        local colour = S.get(ctx, "accent")
+
+        if limit > 0
+            and row.occupied > limit then
+
+            colour = S.get(ctx, "danger")
+        end
+
+        c:text(x, y, text, colour, bg)
         return
     end
 
@@ -440,9 +482,21 @@ local function renderRow(c, row, x, y, width, active, ctx)
         colour = S.get(ctx, "danger")
     end
 
+    local displayStatus = status
+
+    if status == "queued"
+        and rt.waitReason == "group_limit" then
+
+        displayStatus = "group_limit"
+    end
+
+    if rt.reserved then
+        displayStatus = "*" .. displayStatus
+    end
+
     field(0, a - 1, conditionText(rule, rt))
     field(a, b - 1, requestText(rule, rt))
-    field(a + b, width - a - b, status, colour)
+    field(a + b, width - a - b, displayStatus, colour)
 end
 
 -- Rule editor
@@ -791,6 +845,13 @@ local function openGroup(entry)
         ),
 
         enabled = not entry or entry.group.enabled,
+
+        maxActive = tostring(
+            entry and entry.group.maxActive or 0
+        ),
+
+        sticky = entry ~= nil
+            and entry.group.sticky == true,
     })
 
     message:set("")
@@ -803,10 +864,22 @@ local function saveGroup()
         name = d.name,
         order = tonumber(d.order),
         enabled = d.enabled,
+
+        maxActive = tonumber(d.maxActive),
+        sticky = d.sticky,
     }
 
     if not group.order then
         message:set("Invalid order")
+        return
+    end
+
+    if not group.maxActive
+        or group.maxActive < 0
+        or group.maxActive >= math.huge
+        or group.maxActive % 1 ~= 0 then
+
+        message:set("Invalid max active")
         return
     end
 
@@ -845,6 +918,22 @@ local function groupEditor(d)
 
         Field("Order", "order", d.order, true),
 
+        Field(
+            "Max active (0 = unlimited)",
+            "maxActive",
+            d.maxActive,
+            true
+        ),
+
+        w.Checkbox({
+            text = "Sticky",
+            checked = d.sticky,
+
+            onChange = function(value)
+                changeDraft("sticky", value)
+            end,
+        }),
+
         w.Checkbox({
             text = "Enabled",
             checked = d.enabled,
@@ -877,16 +966,32 @@ local function details(row)
     local e = row.entry
 
     if row.kind == "group" then
+        local group = e.group
+        local limit = group.maxActive or 0
+
         return ui.column({}, {
-            Label("Group #" .. e.id .. ": " .. e.group.name),
+            Label(
+                "Group #" .. e.id
+                .. ": " .. group.name
+            ),
 
             Label(
                 tostring(row.count) .. " rules | "
-                .. (e.group.enabled
-                    and "Enabled" or "Disabled")
+                .. "Active: " .. (row.active or 0)
+                .. " | Reserved: " .. (row.reserved or 0)
+                .. " | Max: "
+                .. (limit > 0
+                    and tostring(limit)
+                    or "Unlimited")
             ),
 
-            Label("Click [+/-] or press Enter to toggle", "muted"),
+            Label(
+                (group.enabled
+                    and "Enabled" or "Disabled")
+                .. " | Sticky: "
+                .. (group.sticky and "On" or "Off"),
+                "muted"
+            ),
         })
     end
 
@@ -903,6 +1008,7 @@ local function details(row)
             .. " | Cooldown: " .. r.cooldown .. "s"
             .. " | Craftable: "
             .. (rt.bound and "Bound" or "Unbound")
+            .. (rt.reserved and " | Reserved" or "")
         ),
 
         Label(
