@@ -51,7 +51,10 @@ function H.bindRedstone(cfg)
             sides[side] = true
         end
     end
-    assert(cfg.ports.source.trigger~=nil and cfg.ports.target.ready~=nil, "Missing trigger/ready port")
+    assert(cfg.ports.source.trigger ~= nil
+        and cfg.ports.target.permit ~= nil
+        and cfg.ports.target.reset ~= nil,
+        "Missing trigger/permit/reset port")
     for _, g in ipairs(Profiles.gears) do
         for _, m in ipairs(machines) do
             assert(cfg.ports[m][g[m]]~=nil, "Missing gear port: "..m.."."..g[m])
@@ -63,12 +66,6 @@ end
 function H.bind(cfg)
     local control, target = H.bindNetworks(cfg)
     return {control=control,target=target,redstone=H.bindRedstone(cfg)}
-end
-
-function H.verifyNetworks(hw, cfg)
-    local control, target = H.bindNetworks(cfg)
-    assert(control.address==hw.control.address and target.address==hw.target.address,
-        "ME network binding changed; restart after inspection")
 end
 
 local function tokenLabels(cfg)
@@ -86,7 +83,7 @@ function H.bindTokens(hw, cfg)
     assert(type(list)=="table", err or "Cannot enumerate craftables")
     local itemName, damage
     for _, c in pairs(list) do
-        local stack = c.getStack()
+        local stack = c.getItemStack()
         if stack and expected[stack.label] then
             assert(not result[stack.label], "Ambiguous token: "..stack.label)
             assert(type(stack.name)=="string" and type(stack.damage)=="number", "Invalid token stack")
@@ -99,23 +96,19 @@ function H.bindTokens(hw, cfg)
     return result
 end
 
-function H.ready(hw, cfg)
-    local v = hw.redstone.target.getInput(cfg.ports.target.ready)
-    assert(type(v)=="number", "Invalid target ready input")
-    return v > 0
+function H.permit(hw, cfg)
+    return hw.redstone.target.getInput(cfg.ports.target.permit) > 0
 end
 
 -- Snapshot only real stock; ignore zero-size craftable catalogue entries.
 function H.inspect(hw)
     local list, err = hw.target.getItemsInNetwork()
     assert(type(list)=="table", err or "Cannot read target inventory")
-    local inv = {counts={}, mask=nil, materialCount=0, maskCount=0, items={}}
+    local inv = {mask=nil, materialCount=0, maskCount=0, items={}}
     for _, item in pairs(list) do
         if type(item.size)=="number" and item.size>0 then
             assert(type(item.name)=="string" and type(item.damage)=="number", "Invalid inventory stack")
             local id = Profiles.maskId(item.name)
-            local key = item.name .. ":" .. tostring(item.damage) .. ":" .. tostring(item.tag or "")
-            inv.counts[key] = (inv.counts[key] or 0) + item.size
             inv.items[#inv.items+1] = {name=item.name, label=item.label, damage=item.damage, size=item.size}
             if id then
                 assert(not inv.mask or inv.mask==id, "Multiple mask types in target")
@@ -127,19 +120,6 @@ function H.inspect(hw)
     end
     assert(inv.maskCount<=1, "Multiple masks in target")
     return inv
-end
-
-function H.sameInventory(a,b)
-    for k,v in pairs(a.counts) do if b.counts[k]~=v then return false end end
-    for k,v in pairs(b.counts) do if a.counts[k]~=v then return false end end
-    return true
-end
-
-function H.consumed(before,after)
-    for k,v in pairs(before.counts) do
-        if (after.counts[k] or 0)<v then return true end
-    end
-    return false
 end
 
 function H.request(craftable, label, cfg)
@@ -174,11 +154,13 @@ end
 
 -- Nominal two game ticks. No automatic re-pulse after an exception.
 function H.pulse(device, side)
-    assert(device.getOutput(side)==0, "Output already high")
-    device.setOutput(side,15)
-    local ok, err = pcall(os.sleep,0.1)
-    device.setOutput(side,0)
-    assert(ok,err)
+    local ok, err = pcall(function()
+        device.setOutput(side, 15)
+        os.sleep(0.1)
+    end)
+
+    device.setOutput(side, 0)
+    assert(ok, err)
 end
 
 function H.assertLow(hw,cfg)
@@ -187,17 +169,73 @@ function H.assertLow(hw,cfg)
             assert(hw.redstone[name].getOutput(side)==0,"Output not low: "..name.."."..port)
         end
     end
+    assert(
+        hw.redstone.target.getOutput(cfg.ports.target.reset) == 0,
+        "Reset output not low"
+    )
 end
 
--- A low output is not a mechanical reset; never send toggle pulses here.
-function H.clearOutputs(hw,cfg)
-    local errors = {}
-    for _,name in ipairs(machines) do
-        for port,side in pairs(cfg.ports[name]) do
-            local ok,err=pcall(hw.redstone[name].setOutput,side,0)
-            if not ok then errors[#errors+1]=name.."."..port..": "..tostring(err) end
+local GEAR_PATH = "/home/asterion/gear.state"
+
+function H.loadGear(cfg)
+    local f = assert(io.open(GEAR_PATH, "r"))
+    local line = f:read("*l")
+    f:close()
+
+    local source, linac1, linac2 =
+        (line or ""):match("^(%S+)%s+(%S+)%s+(%S+)$")
+
+    local gear = {
+        source = source,
+        linac1 = linac1,
+        linac2 = linac2
+    }
+
+    for _, name in ipairs(machines) do
+        local v = gear[name]
+        assert(v and (
+            v == "none" or
+            (v ~= "trigger" and cfg.ports[name][v] ~= nil)
+        ), "Invalid stored gear: " .. name)
+    end
+
+    return gear
+end
+
+function H.saveGear(gear)
+    local f = assert(io.open(GEAR_PATH, "w"))
+    local ok, err = f:write(
+        gear.source, " ",
+        gear.linac1, " ",
+        gear.linac2, "\n"
+    )
+    f:close()
+    assert(ok, err)
+end
+
+function H.switchGear(hw, cfg, profile)
+    local changed = false
+
+    for _, name in ipairs(machines) do
+        local old = hw.gear[name]
+        local new = profile[name]
+
+        if old ~= new then
+            if old ~= "none" then
+                H.pulse(hw.redstone[name],
+                    cfg.ports[name][old])
+            end
+
+            H.pulse(hw.redstone[name],
+                cfg.ports[name][new])
+
+            hw.gear[name] = new
+            H.saveGear(hw.gear)
+            changed = true
         end
     end
-    return #errors==0,table.concat(errors,"; ")
+
+    return changed
 end
+
 return H

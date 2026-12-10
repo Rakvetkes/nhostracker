@@ -38,7 +38,7 @@ local function setup(id)
     end
     local craftables={}
     for _,label in ipairs(labels) do
-        craftables[#craftables+1]={getStack=function() return {label=label,name="gregtech:gear",damage=123} end,
+        craftables[#craftables+1]={getItemStack=function() return {label=label,name="gregtech:gear",damage=123} end,
             request=function(n,_,cpu)
                 assert(n==1 and cpu==cfg.network.controlCpuName)
                 requests[#requests+1]=label; local submitted=t

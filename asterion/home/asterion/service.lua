@@ -19,7 +19,13 @@ local function log(level,msg)
 end
 local function loadConfig()
     local c=assert(loadfile(PATH))()
-    for _,key in ipairs({"pollInterval","fireCooldown","armDelay","requestTimeout","targetTimeout"}) do
+    for _,key in ipairs({
+        "pollInterval",
+        "fireCooldown",
+        "armDelay",
+        "requestRetryInterval",
+        "requestTimeout"
+    }) do
         local v=c.timing[key]
         assert(type(v)=="number" and v>0 and v<math.huge,"Invalid timing: "..key)
     end
@@ -30,8 +36,8 @@ local function begin(profile)
     assert(not fs.exists(JOURNAL),"Unresolved previous round")
     local f=assert(io.open(JOURNAL,"w"))
     local ok,err=f:write("mask=",profile.id," gear=",tostring(profile.gear),"\n")
-    local closed,why=f:close()
-    assert(ok,err); assert(closed,why)
+    f:close()
+    assert(ok, err)
     assert(fs.exists(JOURNAL),"Journal was not written")
     state.mask=profile.id; state.gear=profile.gear
     log("INFO","Starting "..profile.id.." gear "..profile.gear)
@@ -42,49 +48,83 @@ local function finish()
     log("INFO","Round completed: "..tostring(state.mask))
 end
 local function fault(err)
-    state.error=tostring(err); phase("ERROR")
-    if hw then
-        local ok,cleared,why=pcall(H.clearOutputs,hw,cfg)
-        if not ok or not cleared then
-            state.error=state.error.."; output cleanup: "..tostring(ok and why or cleared)
-        end
-    end
-    log("ERROR",state.error)
+    state.error = tostring(err)
+    phase("ERROR")
+    log("ERROR", state.error)
 end
+
 local function step()
-    if paused then phase("PAUSED"); return end
-    phase("IDLE")
-    H.verifyNetworks(hw,cfg)
-    local inv=H.inspect(hw)
-    if inv.materialCount==0 then state.detail="Waiting for target material"; return end
-    if not inv.mask then state.detail="Waiting for mask"; return end
-    local profile=P.get(inv.mask)
-    if not cfg.enabledGears[profile.gear] then
-        state.detail="Gear "..profile.gear.." disabled: "..inv.mask; return
+    if paused then
+        phase("PAUSED")
+        return
     end
-    if not H.ready(hw,cfg) then state.detail="Target busy"; return end
-    state.detail=nil
-    C.run(hw,cfg,inv,profile,{phase=phase,begin=begin,finish=finish,
-        detail=function(v) state.detail=v end,
-        checkRetry=function()
-            assert(not stopRequested,"Stopped during delivery retry; inspect pending round")
-        end})
+
+    phase("IDLE")
+
+    if not H.permit(hw, cfg) then
+        state.detail = "Waiting for permit"
+        return
+    end
+
+    local inv = H.inspect(hw)
+
+    if not inv.mask then
+        state.detail = "Waiting for mask"
+        return
+    end
+
+    if inv.materialCount == 0 then
+        state.detail = "Waiting for target material"
+        return
+    end
+
+    local profile = P.get(inv.mask)
+
+    if not cfg.enabledGears[profile.gear] then
+        state.detail = "Gear disabled: " .. profile.gear
+        return
+    end
+
+    state.detail = nil
+
+    C.run(hw, cfg, profile, {
+        phase = phase,
+        begin = begin,
+        finish = finish,
+        detail = function(v)
+            state.detail = v
+        end,
+        checkRetry = function()
+            assert(not stopRequested,
+                "Stopped during delivery retry")
+        end
+    })
 end
+
 function S.isRunning() return worker~=nil and worker:status()~="dead" end
-function S.start()
+function S.start(singleRound)
     if starting or S.isRunning() then return nil,"Already running or starting" end
     starting=true
     local candidate,ready
     local ok,err=pcall(function()
         assert(not fs.exists(JOURNAL),"Pending round: inspect hardware and ast reset --confirm")
         cfg=loadConfig(); hw=H.bind(cfg)
-        H.assertLow(hw,cfg); H.bindTokens(hw,cfg)
+        H.assertLow(hw,cfg)
+        hw.tokens = H.bindTokens(hw,cfg)
+        hw.gear = H.loadGear(cfg)
         state={phase="IDLE",rounds=0,startedAt=computer.uptime()}
         stopRequested=false; paused=false
         candidate=thread.create(function()
             while not ready do os.sleep(0.05) end
             local success,why=pcall(function()
-                while not stopRequested do step(); os.sleep(cfg.timing.pollInterval) end
+                if singleRound then
+                    step()
+                else
+                    while not stopRequested do
+                        step()
+                        os.sleep(cfg.timing.pollInterval)
+                    end
+                end
             end)
             if success then phase("STOPPED"); log("INFO","Stopped") else fault(why) end
         end)
@@ -96,6 +136,9 @@ function S.start()
         worker=nil; state.error=tostring(err); phase("ERROR"); return nil,state.error
     end
     log("INFO","Started"); return true
+end
+function S.once()
+    return S.start(true)
 end
 function S.stop()
     if starting then return nil,"Starting" end
@@ -122,7 +165,7 @@ end
 function S.inspect()
     local c=loadConfig(); local h=H.bind(c)
     local inv=H.inspect(h)
-    return {control=h.control.address,target=h.target.address,ready=H.ready(h,c),
+    return {control=h.control.address,target=h.target.address,permit=H.permit(h,c),
         inventory=inv,profile=inv.mask and P.get(inv.mask) or nil}
 end
 function S.reset(confirm)
@@ -134,7 +177,6 @@ function S.reset(confirm)
     -- or rods left over, and no outstanding delayed trigger.
     local cpus=h.control.getCpus()
     for _,cpu in pairs(cpus) do assert(cpu.busy==false,"CPU still busy or status unknown") end
-    assert(H.ready(h,c),"Target still busy")
     if fs.exists(JOURNAL) then assert(fs.remove(JOURNAL),"Cannot clear journal") end
     state={phase="STOPPED",rounds=0}; paused=false; stopRequested=false
     log("WARN","Manual reset acknowledged")

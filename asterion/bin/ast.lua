@@ -11,7 +11,9 @@ local ok,err=pcall(function()
         end
     elseif cmd=="inspect" then
         local s=S.inspect()
-        print("Control: "..s.control); print("Target: "..s.target); print("Ready: "..tostring(s.ready))
+        print("Control: "..s.control);
+        print("Target: "..s.target);
+        print("Permit: " .. tostring(s.permit))
         for _,v in ipairs(s.inventory.items) do print(v.size,v.name,v.damage,v.label) end
         local p=s.profile
         if p then
@@ -20,7 +22,8 @@ local ok,err=pcall(function()
         end
     elseif cmd=="reset" then
         assert(S.reset(args[2]=="--confirm")); print("Reset acknowledged")
-    elseif cmd=="start" or cmd=="stop" or cmd=="pause" or cmd=="resume" then
+    elseif cmd=="start" or cmd=="stop" or cmd=="pause"
+        or cmd=="resume" or cmd=="once" then
         local success,msg=S[cmd](); assert(success,msg); print(msg or "OK")
     else
         error("ast start|stop|pause|resume|status|inspect|reset --confirm")
