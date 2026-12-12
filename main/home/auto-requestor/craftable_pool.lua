@@ -27,78 +27,12 @@ function Pool:get(resource)
     return entry.craftable, entry.label
 end
 
--- Execute at most one synchronous API call.
+-- Delegate one binding step.
+-- Resource adapters must perform at most
+-- one synchronous ME API call per step.
 
 function Pool:stepBinding(state)
-    if state.stage == "lookup" then
-        local stack = Resource.lookup(
-            self.me, state.resource
-        )
-
-        if not stack then
-            return true, nil, "Resource not found"
-        end
-
-        if not stack.isCraftable then
-            return true, nil, "Resource is not craftable"
-        end
-
-        if stack.hasTag
-            and type(stack.tag) ~= "string" then
-
-            return true, nil, "Exact NBT unavailable"
-        end
-
-        state.stack = stack
-        state.stage = "search"
-
-        return false
-
-    elseif state.stage == "search" then
-        local stack = state.stack
-
-        state.candidates = self.me.getCraftables({
-            name = stack.name,
-            damage = stack.damage,
-            label = stack.label,
-        })
-
-        if #state.candidates == 0 then
-            return true, nil, "No exact craftable match"
-        end
-
-        state.stage = "match"
-        state.index = 1
-
-        return false
-
-    elseif state.stage == "match" then
-        local craftable =
-            state.candidates[state.index]
-
-        if not craftable then
-            return true, nil, "No exact craftable match"
-        end
-
-        local output = craftable.getItemStack()
-
-        if output
-            and Resource.matches(state.stack, output) then
-
-            return true, craftable, nil,
-                Resource.label(state.resource, output)
-        end
-
-        state.index = state.index + 1
-
-        if state.index > #state.candidates then
-            return true, nil, "No exact craftable match"
-        end
-
-        return false
-    end
-
-    error("Invalid binding stage")
+    return Resource.stepBinding(self.me, state)
 end
 
 -- Advance a shared binding operation.

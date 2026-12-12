@@ -13,15 +13,28 @@ local function resource(r, itemOnly)
     assert(type(r) == 'table', 'Expected resource')
 
     assert(
-        r.kind == 'item'
-        or (not itemOnly and r.kind == 'fluid'),
-        'Invalid resource kind'
+        r.kind == "item"
+        or (
+            not itemOnly
+            and (
+                r.kind == "fluid"
+                or r.kind == "essentia"
+            )
+        ),
+        "Invalid resource kind"
     )
 
     assert(
         type(r.name) == 'string' and r.name:match('%S'),
         'Missing resource name'
     )
+
+    if r.kind == "essentia" then
+        assert(
+            r.name:match("^[a-z0-9_]+$"),
+            "Invalid aspect ID"
+        )
+    end
 
     local result = {
         kind = r.kind,

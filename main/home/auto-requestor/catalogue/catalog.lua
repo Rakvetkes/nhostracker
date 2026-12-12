@@ -138,17 +138,66 @@ function Catalog.open(path)
     self.dictionary = readAll(path .. "/grams.idx")
     self.offsets = readAll(path .. "/offsets.bin")
 
-    local magic, items, fluids = string.unpack(
-        "<c4I4I4", self.dictionary
-    )
+    local magic, typeCount, total, pos =
+        string.unpack("<c4BI4", self.dictionary)
 
-    assert(magic == "AR01", "Unknown catalogue format")
-    assert((#self.dictionary - 12) % 11 == 0)
+    assert(magic == "AR02", "Unknown catalogue format")
 
-    self.itemCount = items
-    self.fluidCount = fluids
-    self.total = items + fluids
-    self.gramCount = (#self.dictionary - 12) / 11
+    self.total = total
+
+    self.types = {}
+    self.typesById = {}
+    self.typeOrder = {}
+
+    local expectedFirst = 0
+
+    for _ = 1, typeCount do
+        local id, length, first, count
+
+        id, length, first, count, pos =
+            string.unpack("<BBI4I4", self.dictionary, pos)
+
+        assert(length > 0, "Empty resource type")
+
+        local name = self.dictionary:sub(
+            pos, pos + length - 1
+        )
+
+        assert(#name == length, "Truncated type name")
+
+        pos = pos + length
+
+        assert(not self.types[name], "Duplicate type name")
+        assert(not self.typesById[id], "Duplicate type ID")
+        assert(first == expectedFirst, "Invalid type range")
+
+        local entry = {
+            id = id,
+            name = name,
+            first = first,
+            count = count,
+            stop = first + count,
+        }
+
+        self.types[name] = entry
+        self.typesById[id] = entry
+
+        self.typeOrder[#self.typeOrder + 1] = entry
+
+        expectedFirst = entry.stop
+    end
+
+    assert(expectedFirst == self.total,
+        "Invalid total record count")
+
+    self.gramStart = pos
+
+    local gramBytes = #self.dictionary - pos + 1
+
+    assert(gramBytes >= 0 and gramBytes % 11 == 0,
+        "Invalid gram dictionary")
+
+    self.gramCount = gramBytes / 11
 
     assert(self.total <= 65536)
     assert(#self.offsets == (self.total + 1) * 4)
@@ -177,6 +226,19 @@ function Catalog.open(path)
     return self
 end
 
+function Catalog:getTypes()
+    local result = {}
+
+    for i, entry in ipairs(self.typeOrder) do
+        result[i] = {
+            name = entry.name,
+            count = entry.count,
+        }
+    end
+
+    return result
+end
+
 function Catalog:close()
     if self.records then
         self.records:close()
@@ -199,7 +261,7 @@ function Catalog:lookup(key)
 
     while lo <= hi do
         local mid = math.floor((lo + hi) / 2)
-        local pos = 13 + mid * 11
+        local pos = self.gramStart + mid * 11
 
         local current = string.unpack(
             ">I3", self.dictionary, pos
@@ -256,9 +318,20 @@ function Catalog:record(id)
         pos + nameLength + labelLength - 1
     )
 
+    local resourceType = assert(
+        self.typesById[kind],
+        "Unknown resource type ID"
+    )
+
+    assert(
+        id >= resourceType.first
+        and id < resourceType.stop,
+        "Record outside resource type range"
+    )
+
     local record = {
         id = id,
-        kind = kind == 0 and "item" or "fluid",
+        kind = resourceType.name,
         name = name,
         damage = meta,
         hasNBT = nbt ~= 0,
@@ -313,10 +386,14 @@ function Catalog:query(text, kind)
 
     local lo, hi = 0, self.total
 
-    if kind == "item" then
-        hi = self.itemCount
-    elseif kind == "fluid" then
-        lo = self.itemCount
+    if kind and kind ~= "all" then
+        local resourceType = assert(
+            self.types[kind],
+            "Unknown resource type: " .. tostring(kind)
+        )
+
+        lo = resourceType.first
+        hi = resourceType.stop
     end
 
     -- Empty query: browse the catalogue by ID.

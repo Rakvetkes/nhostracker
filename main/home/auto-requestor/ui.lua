@@ -188,7 +188,9 @@ local function resourceName(resource, label)
     if label then return label end
     if resource.label then return resource.label end
 
-    if resource.kind == "fluid" then
+    if resource.kind == "fluid"
+        or resource.kind == "essentia" then
+
         return resource.name
     end
 
@@ -197,9 +199,15 @@ local function resourceName(resource, label)
 end
 
 local function resourceAmount(resource, n)
-    local suffix = resource
-        and resource.kind == "fluid"
-        and " L" or ""
+    local suffix = ""
+
+    if resource then
+        if resource.kind == "fluid" then
+            suffix = " L"
+        elseif resource.kind == "essentia" then
+            suffix = " Ess"
+        end
+    end
 
     return formatAmount(n) .. suffix
 end
@@ -773,7 +781,7 @@ local function ruleEditor(d, snapshot)
         end),
 
         Button(
-            "Use Condition Item",
+            "Use Condition Resource",
             copyConditionToTarget,
             busy:get()
                 or d.conditionKind == "always"

@@ -34,8 +34,8 @@ local function Label(text, muted)
 end
 
 local function itemLabel(item)
-    local prefix = item.kind == "fluid"
-        and "[F] " or "[I] "
+    local prefix = "[" ..
+        item.kind:sub(1, 1):upper() .. "] "
 
     local suffix = item.hasNBT and " [NBT]" or ""
 
@@ -250,17 +250,16 @@ function Picker:choose(item)
         return
     end
 
-    if item.kind == "fluid" then
-        self:finish({
-            kind = "fluid",
-            name = item.name,
-            label = item.label,
-        })
-
+    if item.kind == "item" then
+        self:beginEdit(item, true)
         return
     end
 
-    self:beginEdit(item, true)
+    self:finish({
+        kind = item.kind,
+        name = item.name,
+        label = item.label,
+    })
 end
 
 local function buildResource(draft)
@@ -497,6 +496,26 @@ function Picker:view()
         })
     end
 
+    local categories = {
+        categoryButton("All", "all"),
+    }
+
+    local categoryLabels = {
+        item = "Items",
+        fluid = "Fluids",
+        essentia = "Essentia",
+    }
+
+    for _, entry in ipairs(self.catalog:getTypes()) do
+        local name = entry.name
+
+        local label = categoryLabels[name]
+            or name:sub(1, 1):upper() .. name:sub(2)
+
+        categories[#categories + 1] =
+            categoryButton(label, name)
+    end
+
     local information
 
     if pending then
@@ -555,7 +574,7 @@ function Picker:view()
         w.SearchInput({
             key = "search",
             value = input,
-            placeholder = "Search items and fluids...",
+            placeholder = "Search resources...",
             debounce = 0.2,
 
             onChange = function(text)
@@ -576,11 +595,7 @@ function Picker:view()
 
         ui.row({
             layout = { gap = 1 },
-        }, {
-            categoryButton("All", "all"),
-            categoryButton("Items", "item"),
-            categoryButton("Fluids", "fluid"),
-        }),
+        }, categories),
 
         Label(information, true),
 

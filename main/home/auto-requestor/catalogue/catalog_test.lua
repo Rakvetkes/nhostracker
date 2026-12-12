@@ -15,8 +15,11 @@ local start = computer.uptime()
 
 local catalog = Catalog.open()
 
-print("Items:", catalog.itemCount)
-print("Fluids:", catalog.fluidCount)
+for _, entry in ipairs(catalog:getTypes()) do
+    print(entry.name .. ":", entry.count)
+end
+
+print("Total:", catalog.total)
 print("Grams:", catalog.gramCount)
 
 print("Open time:",
